@@ -86,8 +86,14 @@ python src/extract_yuri.py --guild-id 123456789012345678 --out ./archive
 # Everything: also downloads media, records who reacted, snapshots members
 python src/extract_yuri.py --guild-id 123456789012345678 --out ./archive --all
 
-# One channel, first 500 messages only
-python src/extract_yuri.py --guild-id 123456789012345678 --channels 111 --limit 500
+# Include only specified channels, and their first 500 messages
+python src/export_discord.py --guild-id 123456789012345678 --channels 111 222 --limit 500
+
+# Exclude specified channels
+python src/export_discord.py --guild-id 123456789012345678 --exclude-channels 111 222
+
+# Invalid: argparse rejects this automatically
+python src/export_discord.py --guild-id 123456789012345678 --channels 111 --exclude-channels 222
 
 # Media only up to 25 MB, attachments and emojis only
 python src/extract_yuri.py --guild-id 123456789012345678 --media \

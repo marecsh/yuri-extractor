@@ -1151,12 +1151,14 @@ def parent_channel_types() -> tuple[type, ...]:
 
 class Exporter:
     def __init__(self, guild: discord.Guild, archive: Archive,
-                 only_channels: set[int], checkpoint_every: int, fresh: bool,
+                 only_channels: Optional[set[int]], exclude_channels: set[int],
+                 checkpoint_every: int, fresh: bool,
                  limit: Optional[int] = None, *, client: Any = None,
                  options: Optional[Options] = None):
         self.guild = guild
         self.arc = archive
         self.only_channels = only_channels
+        self.exclude_channels = exclude_channels
         self.checkpoint_every = checkpoint_every
         self.fresh = fresh
         self.limit = limit  # max archived messages per channel (None = unlimited)
@@ -1188,8 +1190,13 @@ class Exporter:
     # -- messages ---------------------------------------------------------- #
     def message_channels(self, channels) -> list[discord.TextChannel]:
         chans = [c for c in channels if isinstance(c, discord.TextChannel)]
-        if self.only_channels:
+
+        if self.only_channels is not None:
             chans = [c for c in chans if c.id in self.only_channels]
+
+        if self.exclude_channels:
+            chans = [c for c in chans if c.id not in self.exclude_channels]
+
         return sorted(chans, key=lambda c: (c.category_id or 0, c.position))
 
     async def export_channel(self, ch: discord.TextChannel) -> dict:
@@ -1276,7 +1283,10 @@ class Exporter:
 
     # -- phase 2: threads and forum posts ---------------------------------------- #
     def _wants_parent(self, parent_id: int) -> bool:
-        return not self.only_channels or parent_id in self.only_channels
+        if self.only_channels is not None:
+            return parent_id in self.only_channels
+
+        return parent_id not in self.exclude_channels
 
     async def discover_threads(self, channels) -> dict[int, Any]:
         found: dict[int, Any] = {}
@@ -1335,12 +1345,35 @@ class Exporter:
 
     # -- phase 2: who reacted ---------------------------------------------------------- #
     def _allowed_channel_ids(self) -> Optional[set[int]]:
-        if not self.only_channels:
-            return None
-        ids = set(self.only_channels)
-        ids |= {r[0] for r in self.arc.db.execute("SELECT id FROM threads WHERE parent_id IN (%s)" %
-                                                   ",".join("?" * len(ids)), tuple(ids))}
-        return ids
+        if self.only_channels is not None:
+            ids = set(self.only_channels)
+
+            if ids:
+                ids |= {
+                    r[0] for r in self.arc.db.execute(
+                        "SELECT id FROM threads WHERE parent_id IN (%s)" %
+                        ",".join("?" * len(ids)), tuple(ids)
+                    )
+                }
+
+            return ids
+
+        if self.exclude_channels:
+            excluded = set(self.exclude_channels)
+            excluded |= {
+                r[0] for r in self.arc.db.execute(
+                    "SELECT id FROM threads WHERE parent_id IN (%s)" %
+                    ",".join("?" * len(excluded)), tuple(excluded)
+                )
+            }
+
+            return {
+                r[0] for r in self.arc.db.execute(
+                    "SELECT DISTINCT channel_id FROM messages"
+                ) if r[0] not in excluded
+            }
+
+        return None
 
     async def export_reaction_users(self) -> None:
         if self.client is None:
@@ -1468,8 +1501,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--guild-id", type=int, help="ID of the server to export")
     p.add_argument("--out", type=Path, default=Path("archive"),
                    help="Output directory; the database is <out>/<guild_id>.db")
-    p.add_argument("--channels", type=int, nargs="+", default=[],
-                   help="Only export messages from these channel IDs")
+    channel_group = p.add_mutually_exclusive_group()
+    channel_group.add_argument("--channels", type=int, nargs="+", default=None, metavar="ID",
+                               help="Only export messages from these channel IDs")
+    channel_group.add_argument("--exclude-channels", type=int, nargs="+", default=None, metavar="ID",
+                               help="Exclude these channel IDs from message export")
     p.add_argument("--limit", type=positive_int, default=None, metavar="N",
                    help="Archive at most N messages per channel, oldest first (counting "
                         "already archived ones). Combine with --channels to cap one channel.")
@@ -1546,9 +1582,17 @@ async def amain(args: argparse.Namespace) -> int:
             max_file_bytes=int(args.max_file_size * 1048576) if args.max_file_size else None,
             media_concurrency=args.media_concurrency,
         )
-        exporter = Exporter(guild, archive, set(args.channels),
-                            max(1, args.checkpoint_every), args.fresh, args.limit,
-                            client=client, options=options)
+        exporter = Exporter(
+            guild,
+            archive,
+            set(args.channels) if args.channels is not None else None,
+            set(args.exclude_channels or []),
+            max(1, args.checkpoint_every),
+            args.fresh,
+            args.limit,
+            client=client,
+            options=options,
+        )
         await exporter.run()
         return 0
     finally:
