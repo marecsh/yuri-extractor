@@ -135,6 +135,7 @@ The database maps every attachment, emoji, sticker, avatar and role icon to its 
 ## Database schema
 
 The schema is versioned with `PRAGMA user_version` (currently `2`). The diagram renders natively on GitHub.
+Alternatively, a diagram rendered using `mermaid.live` can be viewed by opening `db-schema-diagram.svg`.
 
 ```mermaid
 erDiagram
