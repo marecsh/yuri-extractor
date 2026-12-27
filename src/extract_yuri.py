@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-discord-archiver, Phase 1: Exporter MVP (SQLite edition)
-========================================================
+discord-archiver, Phases 1-2: exporter (SQLite edition)
+=======================================================
 
 Exports a Discord server you own/administer into a single, resumable SQLite
-database.
+database, plus (optionally) a content-addressed folder of downloaded media.
 
 Uses an official *bot* token (never a user token: self-botting violates
 Discord's ToS). The bot only talks to the REST API (no gateway connection),
@@ -12,16 +12,21 @@ so no member/presence intents are needed. The one thing you must enable is the
 privileged "Message Content Intent" in the Developer Portal, otherwise message
 bodies come back empty.
 
-Output: <out>/<guild_id>.db  (schema versioned with PRAGMA user_version)
+Output: <out>/<guild_id>.db           (schema versioned with PRAGMA user_version)
+        <out>/<guild_id>_media/       (only with --media; files named by SHA-256)
 
 Tables
 ------
 guild, guild_assets, roles, channels, channel_overwrites   server structure
+emojis, stickers, scheduled_events, webhooks               server extras (phase 2)
+threads                                                    threads + forum posts (phase 2)
 users                                                      latest snapshot per user
-messages                                                   one row per message
+members, member_roles                                      member snapshot, --members
+messages                                                   one row per message (threads too)
 message_mentions, attachments, message_stickers,
-message_reactions                                          message children
-export_state                                               per-channel resume state
+message_reactions, reaction_users                          message children
+media_items, media_files                                   download queue + stored files
+export_state                                               per-channel/thread resume state
 runs, meta                                                 bookkeeping
 
 Conventions
@@ -41,6 +46,8 @@ Usage
     python export_discord.py --guild-id ... --channels 111 222   # subset
     python export_discord.py --guild-id ... --fresh              # re-export selected channels
     python export_discord.py --guild-id ... --channels 111 --limit 500   # first 500 messages only
+    python export_discord.py --guild-id ... --media              # also download attachments etc.
+    python export_discord.py --guild-id ... --all                # media + reaction users + members
 
 --limit N caps the messages archived *per channel* (oldest first, counting what is already
 archived), so a rerun with a larger --limit, or none, simply continues from where it stopped.
@@ -58,9 +65,11 @@ import json
 import logging
 import mimetypes
 import os
+import shutil
 import sqlite3
 import sys
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -68,9 +77,11 @@ from urllib.parse import urlparse
 
 import discord
 
-SCHEMA_VERSION = 1
+import media as media_mod
+
+SCHEMA_VERSION = 2
 TOOL_NAME = "discord-archiver"
-TOOL_VERSION = "0.2.0"
+TOOL_VERSION = "0.3.0"
 
 log = logging.getLogger("archiver")
 
@@ -88,6 +99,137 @@ _KEEP = object()  # sentinel: "leave the stored value untouched"
 # --------------------------------------------------------------------------- #
 # Schema
 # --------------------------------------------------------------------------- #
+# Tables added in schema v2. Shared by fresh databases and the v1 -> v2 migration so the
+# two can never drift apart (tests compare them).
+NEW_TABLES_SQL = """
+CREATE TABLE emojis (                          -- custom server emojis
+    id             INTEGER PRIMARY KEY,
+    name           TEXT NOT NULL,
+    animated       INTEGER NOT NULL,
+    available      INTEGER NOT NULL,
+    managed        INTEGER NOT NULL,
+    require_colons INTEGER NOT NULL,
+    role_ids       TEXT,                       -- JSON array: roles allowed to use it
+    creator_id     INTEGER,
+    created_at     TEXT,
+    url            TEXT NOT NULL
+);
+
+CREATE TABLE stickers (                        -- custom server stickers
+    id          INTEGER PRIMARY KEY,
+    name        TEXT NOT NULL,
+    description TEXT,
+    emoji       TEXT,                          -- the sticker's related emoji tag
+    format      TEXT,
+    available   INTEGER NOT NULL,
+    creator_id  INTEGER,
+    created_at  TEXT,
+    url         TEXT NOT NULL
+);
+
+CREATE TABLE scheduled_events (
+    id            INTEGER PRIMARY KEY,
+    name          TEXT NOT NULL,
+    description   TEXT,
+    start_time    TEXT,
+    end_time      TEXT,
+    status        TEXT,
+    entity_type   TEXT,
+    privacy_level TEXT,
+    channel_id    INTEGER,
+    location      TEXT,
+    creator_id    INTEGER,
+    user_count    INTEGER,
+    image_url     TEXT
+);
+
+CREATE TABLE webhooks (                        -- metadata only: tokens are never stored
+    id             INTEGER PRIMARY KEY,
+    name           TEXT,
+    channel_id     INTEGER,
+    type           TEXT,
+    creator_id     INTEGER,
+    application_id INTEGER,
+    avatar_url     TEXT
+);
+
+CREATE TABLE threads (                         -- messages live in messages, keyed by thread id
+    id                    INTEGER PRIMARY KEY,
+    parent_id             INTEGER NOT NULL,
+    name                  TEXT NOT NULL,
+    type                  TEXT NOT NULL,
+    owner_id              INTEGER,
+    archived              INTEGER NOT NULL,
+    locked                INTEGER NOT NULL,
+    archived_at           TEXT,
+    archiver_id           INTEGER,
+    auto_archive_duration INTEGER,
+    created_at            TEXT,
+    message_count         INTEGER,
+    member_count          INTEGER,
+    slowmode_delay        INTEGER,
+    invitable             INTEGER,
+    applied_tags          TEXT,                -- JSON array (forum posts)
+    flags                 INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_threads_parent ON threads (parent_id);
+
+CREATE TABLE members (                         -- snapshot, only with --members
+    user_id           INTEGER PRIMARY KEY,
+    nick              TEXT,
+    guild_avatar_hash TEXT,
+    joined_at         TEXT,
+    premium_since     TEXT,
+    pending           INTEGER,
+    timed_out_until   TEXT,
+    flags             INTEGER
+);
+
+CREATE TABLE member_roles (
+    user_id INTEGER NOT NULL REFERENCES members(user_id) ON DELETE CASCADE,
+    role_id INTEGER NOT NULL,
+    PRIMARY KEY (user_id, role_id)
+) WITHOUT ROWID;
+
+CREATE TABLE reaction_users (                  -- who reacted with what, only with --reactions
+    message_id INTEGER NOT NULL,
+    emoji_key  TEXT NOT NULL,
+    user_id    INTEGER NOT NULL,
+    PRIMARY KEY (message_id, emoji_key, user_id),
+    FOREIGN KEY (message_id, emoji_key)
+        REFERENCES message_reactions(message_id, emoji_key) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE INDEX idx_reaction_users_user ON reaction_users (user_id);
+
+CREATE TABLE media_files (                     -- content-addressed: one row per distinct file
+    sha256       TEXT PRIMARY KEY,
+    size         INTEGER NOT NULL,
+    content_type TEXT,
+    path         TEXT NOT NULL,                -- relative to <guild_id>_media/
+    created_at   TEXT NOT NULL
+);
+
+CREATE TABLE media_items (                     -- download queue + result per referenced asset
+    kind       TEXT NOT NULL,                  -- attachment|emoji|sticker|avatar|role_icon
+    ref        TEXT NOT NULL,                  -- attachment/emoji/sticker id, avatar hash,
+                                               -- role icon url path (without query)
+    url        TEXT NOT NULL,
+    status     TEXT NOT NULL DEFAULT 'pending'
+               CHECK (status IN ('pending', 'ok', 'failed', 'skipped')),
+    sha256     TEXT REFERENCES media_files(sha256),
+    error      TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (kind, ref)
+) WITHOUT ROWID;
+CREATE INDEX idx_media_items_status ON media_items (status);
+"""
+
+MIGRATIONS = {
+    1: """
+ALTER TABLE message_reactions ADD COLUMN users_fetched INTEGER NOT NULL DEFAULT 0;
+""" + NEW_TABLES_SQL,
+}
+
 SCHEMA_SQL = """
 CREATE TABLE meta (
     key   TEXT PRIMARY KEY,
@@ -244,8 +386,8 @@ CREATE TABLE attachments (
     height        INTEGER,
     description   TEXT,
     spoiler       INTEGER NOT NULL,
-    local_path    TEXT,                        -- reserved for Phase 2 downloads
-    downloaded_at TEXT                         -- reserved for Phase 2 downloads
+    local_path    TEXT,                        -- unused since v2: see media_items
+    downloaded_at TEXT                         -- unused since v2: see media_items
 );
 CREATE INDEX idx_attachments_message ON attachments (message_id);
 
@@ -257,7 +399,7 @@ CREATE TABLE message_stickers (
     PRIMARY KEY (message_id, sticker_id)
 ) WITHOUT ROWID;
 
-CREATE TABLE message_reactions (               -- counts only (users: Phase 2)
+CREATE TABLE message_reactions (               -- counts; who reacted: reaction_users
     message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
     emoji_key  TEXT NOT NULL,                  -- 'c:<id>' custom, 'u:<char>' unicode
     emoji_id   INTEGER,
@@ -265,6 +407,7 @@ CREATE TABLE message_reactions (               -- counts only (users: Phase 2)
     animated   INTEGER NOT NULL,
     count      INTEGER NOT NULL,
     me         INTEGER NOT NULL,
+    users_fetched INTEGER NOT NULL DEFAULT 0,  -- 0 todo, 1 done, 2 message gone (v2)
     PRIMARY KEY (message_id, emoji_key)
 ) WITHOUT ROWID;
 
@@ -277,7 +420,7 @@ CREATE TABLE export_state (
     error           TEXT,
     updated_at      TEXT NOT NULL
 );
-"""
+""" + NEW_TABLES_SQL
 
 
 # --------------------------------------------------------------------------- #
@@ -485,6 +628,89 @@ def serialize_message(m: discord.Message) -> dict:
     }
 
 
+def serialize_guild_emoji(e: discord.Emoji) -> dict:
+    return {
+        "id": snow(e.id), "name": e.name, "animated": bool(e.animated),
+        "available": bool(e.available), "managed": bool(e.managed),
+        "require_colons": bool(e.require_colons),
+        "role_ids": [snow(r.id) for r in e.roles],
+        "creator_id": snow(e.user.id) if getattr(e, "user", None) else None,
+        "created_at": iso(e.created_at), "url": e.url,
+    }
+
+
+def serialize_guild_sticker(st: discord.GuildSticker) -> dict:
+    return {
+        "id": snow(st.id), "name": st.name, "description": st.description,
+        "emoji": st.emoji, "format": ename(st.format), "available": bool(st.available),
+        "creator_id": snow(st.user.id) if getattr(st, "user", None) else None,
+        "created_at": iso(st.created_at), "url": st.url,
+    }
+
+
+def serialize_event(ev: discord.ScheduledEvent) -> dict:
+    cover = getattr(ev, "cover_image", None)
+    return {
+        "id": snow(ev.id), "name": ev.name, "description": ev.description,
+        "start_time": iso(ev.start_time), "end_time": iso(ev.end_time),
+        "status": ename(ev.status), "entity_type": ename(ev.entity_type),
+        "privacy_level": ename(ev.privacy_level),
+        "channel_id": snow(ev.channel_id), "location": ev.location,
+        "creator_id": snow(ev.creator_id), "user_count": ev.user_count,
+        "image_url": cover.url if cover else None,
+    }
+
+
+def serialize_webhook(w: discord.Webhook) -> dict:
+    """Metadata only. The webhook token/url is a credential and is deliberately dropped."""
+    user = getattr(w, "user", None)
+    avatar = getattr(w, "avatar", None)
+    return {
+        "id": snow(w.id), "name": w.name, "channel_id": snow(w.channel_id),
+        "type": ename(w.type), "creator_id": snow(user.id) if user else None,
+        "application_id": snow(getattr(w, "application_id", None)),
+        "avatar_url": avatar.url if avatar else None,
+    }
+
+
+def serialize_thread(th: discord.Thread) -> dict:
+    created = getattr(th, "created_at", None) or discord.utils.snowflake_time(th.id)
+    tags = getattr(th, "_applied_tags", None)  # forum post tags (private attr, stable in 2.x)
+    flags = getattr(th, "flags", None)
+    return {
+        "id": snow(th.id), "parent_id": snow(th.parent_id), "name": th.name,
+        "type": ename(th.type), "owner_id": snow(th.owner_id),
+        "archived": bool(th.archived), "locked": bool(th.locked),
+        "archived_at": iso(th.archive_timestamp),
+        "archiver_id": snow(getattr(th, "archiver_id", None)),
+        "auto_archive_duration": th.auto_archive_duration, "created_at": iso(created),
+        "message_count": th.message_count, "member_count": th.member_count,
+        "slowmode_delay": th.slowmode_delay, "invitable": getattr(th, "invitable", None),
+        "applied_tags": [snow(t) for t in tags] if tags else None,
+        "flags": flags.value if flags is not None else 0,
+    }
+
+
+def serialize_member(m: discord.Member) -> dict:
+    guild_avatar = getattr(m, "guild_avatar", None)
+    flags = getattr(m, "flags", None)
+    return {
+        "user": serialize_user(m),
+        "nick": m.nick,
+        "guild_avatar_hash": guild_avatar.key if guild_avatar else None,
+        "joined_at": iso(m.joined_at), "premium_since": iso(m.premium_since),
+        "pending": m.pending, "timed_out_until": iso(m.timed_out_until),
+        "flags": flags.value if flags is not None else 0,
+        "roles": [snow(r.id) for r in m.roles if not r.is_default()],
+    }
+
+
+def emoji_key(e: Any) -> str:
+    """Stable key for a reaction emoji, matching message_reactions.emoji_key."""
+    return f"c:{e.id}" if not isinstance(e, str) and getattr(e, "id", None) else \
+        f"u:{e if isinstance(e, str) else e.name}"
+
+
 # --------------------------------------------------------------------------- #
 # SQLite layer
 # --------------------------------------------------------------------------- #
@@ -514,7 +740,29 @@ class Archive:
             raise RuntimeError(
                 f"{self.path} uses schema v{version}, newer than this tool (v{SCHEMA_VERSION}).")
         elif version < SCHEMA_VERSION:
-            raise RuntimeError(f"{self.path} needs migration from schema v{version}.")
+            self._migrate(version)
+
+    def _migrate(self, version: int) -> None:
+        """Upgrade an older database in place (after taking a backup copy)."""
+        self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        backup = self.path.with_name(f"{self.path.name}.v{version}.bak")
+        if not backup.exists():
+            shutil.copy2(self.path, backup)
+            log.info("Backed up schema v%d database to %s", version, backup)
+        for v in range(version, SCHEMA_VERSION):
+            try:
+                self.db.executescript(
+                    f"BEGIN;\n{MIGRATIONS[v]}\nPRAGMA user_version = {v + 1};\nCOMMIT;")
+            except BaseException:
+                if self.db.in_transaction:
+                    self.db.execute("ROLLBACK")
+                raise
+            log.info("Migrated database schema v%d -> v%d", v, v + 1)
+
+    @property
+    def media_dir(self) -> Path:
+        """Folder for downloaded files, next to the database: <stem>_media/."""
+        return self.path.with_name(f"{self.path.stem}_media")
 
     def close(self) -> None:
         try:
@@ -625,6 +873,153 @@ class Archive:
                 updated_at=excluded.updated_at
         """, (channel_id, name, status, last_id, count, error, now_iso()))
 
+    # -- phase 2: server extras --------------------------------------------- #
+    def write_expressions(self, emojis: list[dict], stickers: list[dict]) -> None:
+        with self.transaction():
+            self.db.execute("DELETE FROM emojis")
+            self.db.executemany("""
+                INSERT INTO emojis VALUES (:id,:name,:animated,:available,:managed,
+                    :require_colons,:role_ids,:creator_id,:created_at,:url)
+            """, [{**e, "role_ids": jdump(e["role_ids"])} for e in emojis])
+            self.db.execute("DELETE FROM stickers")
+            self.db.executemany("""
+                INSERT INTO stickers VALUES (:id,:name,:description,:emoji,:format,
+                    :available,:creator_id,:created_at,:url)
+            """, stickers)
+
+    def write_events(self, events: list[dict]) -> None:
+        with self.transaction():
+            self.db.execute("DELETE FROM scheduled_events")
+            self.db.executemany("""
+                INSERT INTO scheduled_events VALUES (:id,:name,:description,:start_time,
+                    :end_time,:status,:entity_type,:privacy_level,:channel_id,:location,
+                    :creator_id,:user_count,:image_url)
+            """, events)
+
+    def write_webhooks(self, hooks: list[dict]) -> None:
+        with self.transaction():
+            self.db.execute("DELETE FROM webhooks")
+            self.db.executemany("""
+                INSERT INTO webhooks VALUES (:id,:name,:channel_id,:type,:creator_id,
+                    :application_id,:avatar_url)
+            """, hooks)
+
+    def upsert_threads(self, threads: list[dict]) -> None:
+        with self.transaction():
+            self.db.executemany("""
+                INSERT INTO threads VALUES (:id,:parent_id,:name,:type,:owner_id,:archived,
+                    :locked,:archived_at,:archiver_id,:auto_archive_duration,:created_at,
+                    :message_count,:member_count,:slowmode_delay,:invitable,:applied_tags,:flags)
+                ON CONFLICT(id) DO UPDATE SET
+                    parent_id=excluded.parent_id, name=excluded.name, type=excluded.type,
+                    owner_id=excluded.owner_id, archived=excluded.archived,
+                    locked=excluded.locked, archived_at=excluded.archived_at,
+                    archiver_id=excluded.archiver_id,
+                    auto_archive_duration=excluded.auto_archive_duration,
+                    created_at=excluded.created_at, message_count=excluded.message_count,
+                    member_count=excluded.member_count, slowmode_delay=excluded.slowmode_delay,
+                    invitable=excluded.invitable, applied_tags=excluded.applied_tags,
+                    flags=excluded.flags
+            """, [{**t, "archived": int(t["archived"]), "locked": int(t["locked"]),
+                   "applied_tags": jdump(t["applied_tags"])} for t in threads])
+
+    def replace_members(self, members: list[dict]) -> None:
+        """Replace the member snapshot. Each item: serialize_member() output."""
+        with self.transaction():
+            self.db.execute("DELETE FROM members")          # cascades to member_roles
+            for m in members:
+                self._upsert_user(m["user"])
+                self.db.execute(
+                    "INSERT INTO members VALUES (?,?,?,?,?,?,?,?)",
+                    (m["user"]["id"], m["nick"], m["guild_avatar_hash"], m["joined_at"],
+                     m["premium_since"], None if m["pending"] is None else int(m["pending"]),
+                     m["timed_out_until"], m["flags"]))
+                self.db.executemany("INSERT INTO member_roles VALUES (?,?)",
+                                    [(m["user"]["id"], r) for r in m["roles"]])
+
+    # -- phase 2: reaction users --------------------------------------------- #
+    def reaction_work(self, channel_ids: Optional[set[int]] = None) -> list[sqlite3.Row]:
+        """Reactions whose reactor list has not been fetched yet, grouped by message."""
+        rows = self.db.execute("""
+            SELECT r.message_id, r.emoji_key, m.channel_id
+            FROM message_reactions r JOIN messages m ON m.id = r.message_id
+            WHERE r.users_fetched = 0 ORDER BY r.message_id, r.emoji_key""").fetchall()
+        if channel_ids is not None:
+            rows = [r for r in rows if r["channel_id"] in channel_ids]
+        return rows
+
+    def store_reaction_users(self, message_id: int, results: dict[str, Optional[list[dict]]]) -> None:
+        """results: emoji_key -> list of user dicts, or None when the message is gone."""
+        with self.transaction():
+            for key, users in results.items():
+                self.db.execute("DELETE FROM reaction_users WHERE message_id=? AND emoji_key=?",
+                                (message_id, key))
+                if users is None:
+                    state = 2
+                else:
+                    state = 1
+                    for u in users:
+                        self._upsert_user(u)
+                    self.db.executemany(
+                        "INSERT OR IGNORE INTO reaction_users VALUES (?,?,?)",
+                        [(message_id, key, u["id"]) for u in users])
+                self.db.execute(
+                    "UPDATE message_reactions SET users_fetched=? WHERE message_id=? AND emoji_key=?",
+                    (state, message_id, key))
+
+    # -- phase 2: media queue --------------------------------------------------- #
+    def enqueue_media(self, kinds: tuple[str, ...]) -> int:
+        """Register every referenced asset in media_items (existing entries are kept)."""
+        path_of = "substr({c}, 1, instr({c} || '?', '?') - 1)"
+        sources = {
+            "attachment": "SELECT 'attachment', CAST(id AS TEXT), url FROM attachments WHERE url != ''",
+            "emoji": "SELECT 'emoji', CAST(id AS TEXT), url FROM emojis WHERE url != ''",
+            "sticker": "SELECT 'sticker', CAST(id AS TEXT), url FROM stickers WHERE url != ''",
+            "avatar": ("SELECT 'avatar', avatar_hash, MIN(avatar_url) FROM users "
+                       "WHERE avatar_hash IS NOT NULL AND avatar_url IS NOT NULL GROUP BY avatar_hash"),
+            "role_icon": ("SELECT 'role_icon', " + path_of.format(c="icon_url") + ", icon_url "
+                          "FROM roles WHERE icon_url IS NOT NULL"),
+        }
+        before = self.db.execute("SELECT COUNT(*) FROM media_items").fetchone()[0]
+        with self.transaction():
+            for kind in kinds:
+                self.db.execute(
+                    f"INSERT OR IGNORE INTO media_items(kind, ref, url, updated_at) "
+                    f"SELECT q.*, ? FROM ({sources[kind]}) q", (now_iso(),))
+        return self.db.execute("SELECT COUNT(*) FROM media_items").fetchone()[0] - before
+
+    def media_batch(self, kinds: tuple[str, ...], after: tuple[str, str] = ("", ""),
+                    limit: int = 500) -> list[sqlite3.Row]:
+        """Next batch of items still to fetch (anything not 'ok'), keyset-paginated."""
+        marks = ",".join("?" * len(kinds))
+        return self.db.execute(f"""
+            SELECT i.kind, i.ref, i.url, i.status, m.channel_id, a.message_id
+            FROM media_items i
+            LEFT JOIN attachments a ON i.kind = 'attachment' AND a.id = CAST(i.ref AS INTEGER)
+            LEFT JOIN messages m ON m.id = a.message_id
+            WHERE i.status != 'ok' AND i.kind IN ({marks}) AND (i.kind, i.ref) > (?, ?)
+            ORDER BY i.kind, i.ref LIMIT ?""", (*kinds, *after, limit)).fetchall()
+
+    def media_ok(self, kind: str, ref: str, sha256: str, size: int,
+                 content_type: Optional[str], path: str) -> None:
+        with self.transaction():
+            self.db.execute("INSERT OR IGNORE INTO media_files VALUES (?,?,?,?,?)",
+                            (sha256, size, content_type, path, now_iso()))
+            self.db.execute("""UPDATE media_items SET status='ok', sha256=?, error=NULL,
+                               updated_at=? WHERE kind=? AND ref=?""",
+                            (sha256, now_iso(), kind, ref))
+
+    def media_fail(self, kind: str, ref: str, status: str, error: str) -> None:
+        self.db.execute("UPDATE media_items SET status=?, error=?, updated_at=? WHERE kind=? AND ref=?",
+                        (status, error, now_iso(), kind, ref))
+
+    def media_set_url(self, kind: str, ref: str, url: str) -> None:
+        self.db.execute("UPDATE media_items SET url=? WHERE kind=? AND ref=?", (url, kind, ref))
+
+    def media_file_path(self, sha256: str) -> Optional[str]:
+        row = self.db.execute("SELECT path FROM media_files WHERE sha256=?", (sha256,)).fetchone()
+        return row[0] if row else None
+
     # -- messages ---------------------------------------------------------- #
     def _upsert_user(self, u: dict) -> None:
         sig = (u["name"], u["global_name"], u["discriminator"], u["bot"], u["avatar_hash"])
@@ -696,7 +1091,8 @@ class Archive:
                     "INSERT OR IGNORE INTO message_stickers VALUES (?,?,?,?)",
                     [(mid, s["id"], s["name"], s["format"]) for s in m["stickers"]])
                 db.executemany(
-                    "INSERT OR IGNORE INTO message_reactions VALUES (?,?,?,?,?,?,?)",
+                    "INSERT OR IGNORE INTO message_reactions(message_id, emoji_key, emoji_id, emoji_name,"
+                    " animated, count, me) VALUES (?,?,?,?,?,?,?)",
                     [(mid,
                       f"c:{r['emoji']['id']}" if r["emoji"]["id"] else f"u:{r['emoji']['name']}",
                       r["emoji"]["id"], r["emoji"]["name"], int(r["emoji"]["animated"]),
@@ -727,16 +1123,40 @@ async def fetch_asset(asset: Optional[discord.Asset], kind: str) -> Any:
     return (f"{kind}{ext}", ctype, data)
 
 
+@dataclass
+class Options:
+    """Phase 2 switches (see the CLI for what each one does)."""
+    threads: bool = True
+    reactions: bool = False
+    members: bool = False
+    media: bool = False
+    media_kinds: tuple[str, ...] = media_mod.ALL_KINDS
+    max_file_bytes: Optional[int] = None
+    media_concurrency: int = 4
+    media_opener: Any = field(default=None, repr=False)   # tests inject a fake HTTP layer
+
+
+def parent_channel_types() -> tuple[type, ...]:
+    """Channel types that can own threads."""
+    types = [discord.TextChannel, discord.ForumChannel]
+    if hasattr(discord, "MediaChannel"):
+        types.append(discord.MediaChannel)
+    return tuple(types)
+
+
 class Exporter:
     def __init__(self, guild: discord.Guild, archive: Archive,
                  only_channels: set[int], checkpoint_every: int, fresh: bool,
-                 limit: Optional[int] = None):
+                 limit: Optional[int] = None, *, client: Any = None,
+                 options: Optional[Options] = None):
         self.guild = guild
         self.arc = archive
         self.only_channels = only_channels
         self.checkpoint_every = checkpoint_every
         self.fresh = fresh
         self.limit = limit  # max archived messages per channel (None = unlimited)
+        self.client = client  # needed for reaction users and expired-link refresh
+        self.opts = options or Options()
 
     # -- structure --------------------------------------------------------- #
     async def export_structure(self) -> list[discord.abc.GuildChannel]:
@@ -826,25 +1246,182 @@ class Exporter:
                  result["new_messages"], count)
         return result
 
+    # -- phase 2: server extras --------------------------------------------- #
+    async def export_extras(self) -> None:
+        g = self.guild
+        try:
+            emojis, stickers = await g.fetch_emojis(), await g.fetch_stickers()
+            self.arc.write_expressions([serialize_guild_emoji(e) for e in emojis],
+                                       [serialize_guild_sticker(x) for x in stickers])
+            log.info("Exported %d emojis, %d stickers", len(emojis), len(stickers))
+        except discord.HTTPException as exc:
+            log.warning("Could not export emojis/stickers: %s", exc)
+        try:
+            events = await g.fetch_scheduled_events(with_counts=True)
+            self.arc.write_events([serialize_event(e) for e in events])
+            log.info("Exported %d scheduled events", len(events))
+        except discord.HTTPException as exc:
+            log.warning("Could not export scheduled events: %s", exc)
+        try:
+            hooks = await g.webhooks()
+            self.arc.write_webhooks([serialize_webhook(w) for w in hooks])
+            log.info("Exported %d webhooks (metadata only)", len(hooks))
+        except discord.HTTPException as exc:
+            log.info("Webhooks skipped (needs the Manage Webhooks permission): %s", exc)
+
+    # -- phase 2: threads and forum posts ---------------------------------------- #
+    def _wants_parent(self, parent_id: int) -> bool:
+        return not self.only_channels or parent_id in self.only_channels
+
+    async def discover_threads(self, channels) -> dict[int, Any]:
+        found: dict[int, Any] = {}
+        try:
+            for th in await self.guild.active_threads():
+                if self._wants_parent(th.parent_id) or th.id in self.only_channels:
+                    found[th.id] = th
+        except discord.HTTPException as exc:
+            log.warning("Could not list active threads: %s", exc)
+
+        for ch in channels:
+            if not isinstance(ch, parent_channel_types()) or not self._wants_parent(ch.id):
+                continue
+            is_text = isinstance(ch, discord.TextChannel)
+            try:
+                async for th in ch.archived_threads(limit=None):
+                    found[th.id] = th
+            except discord.Forbidden:
+                log.warning("#%s: no access to archived threads", ch.name)
+            except discord.HTTPException as exc:
+                log.warning("#%s: could not list archived threads: %s", ch.name, exc)
+            if is_text:  # private archived threads need Manage Threads
+                try:
+                    async for th in ch.archived_threads(private=True, limit=None):
+                        found[th.id] = th
+                except discord.Forbidden:
+                    log.debug("#%s: private archived threads need Manage Threads", ch.name)
+                except discord.HTTPException as exc:
+                    log.debug("#%s: private archived threads unavailable: %s", ch.name, exc)
+        return found
+
+    async def export_threads(self, channels) -> list[dict]:
+        found = await self.discover_threads(channels)
+        if not found:
+            return []
+        self.arc.upsert_threads([serialize_thread(t) for t in found.values()])
+        log.info("Found %d threads/forum posts", len(found))
+        results = []
+        for i, th in enumerate(sorted(found.values(), key=lambda t: t.id), 1):
+            log.info("[thread %d/%d] %s", i, len(found), th.name)
+            results.append(await self.export_channel(th))
+        return results
+
+    # -- phase 2: member snapshot -------------------------------------------------- #
+    async def export_members(self) -> None:
+        members = []
+        try:
+            async for m in self.guild.fetch_members(limit=None):
+                members.append(serialize_member(m))
+        except (discord.ClientException, discord.HTTPException) as exc:
+            log.warning("Could not fetch members: enable the 'Server Members Intent' for the "
+                        "bot in the Developer Portal. (%s)", exc)
+            return
+        self.arc.replace_members(members)
+        log.info("Exported %d members", len(members))
+
+    # -- phase 2: who reacted ---------------------------------------------------------- #
+    def _allowed_channel_ids(self) -> Optional[set[int]]:
+        if not self.only_channels:
+            return None
+        ids = set(self.only_channels)
+        ids |= {r[0] for r in self.arc.db.execute("SELECT id FROM threads WHERE parent_id IN (%s)" %
+                                                   ",".join("?" * len(ids)), tuple(ids))}
+        return ids
+
+    async def export_reaction_users(self) -> None:
+        if self.client is None:
+            log.warning("Reaction users need a Discord client; skipped.")
+            return
+        work = self.arc.reaction_work(self._allowed_channel_ids())
+        by_message: dict[int, tuple[int, list[str]]] = {}
+        for row in work:
+            by_message.setdefault(row["message_id"], (row["channel_id"], []))[1].append(row["emoji_key"])
+        if not by_message:
+            return
+        log.info("Fetching reaction users for %d messages", len(by_message))
+
+        for n, (message_id, (channel_id, keys)) in enumerate(by_message.items(), 1):
+            messageable = self.client.get_partial_messageable(channel_id, guild_id=self.guild.id)
+            try:
+                msg = await messageable.fetch_message(message_id)
+            except discord.NotFound:
+                self.arc.store_reaction_users(message_id, {k: None for k in keys})
+                continue
+            except discord.Forbidden:
+                log.warning("No access to message %s; reaction users skipped", message_id)
+                continue
+            results: dict[str, Optional[list[dict]]] = {}
+            try:
+                for reaction in msg.reactions:
+                    key = emoji_key(reaction.emoji)
+                    if key in keys:
+                        results[key] = [serialize_user(u) async for u in reaction.users(limit=None)]
+            except discord.HTTPException as exc:
+                log.warning("Reaction users failed for message %s: %s", message_id, exc)
+                continue
+            for key in keys:              # reaction removed since the export: nobody left
+                results.setdefault(key, [])
+            self.arc.store_reaction_users(message_id, results)
+            if n % 200 == 0:
+                log.info("Reaction users: %d/%d messages", n, len(by_message))
+
+    # -- phase 2: media ------------------------------------------------------------------- #
+    async def _refresh_attachment(self, channel_id: int, message_id: int,
+                                  attachment_id: int) -> Optional[str]:
+        if self.client is None:
+            return None
+        try:
+            msg = await self.client.get_partial_messageable(
+                channel_id, guild_id=self.guild.id).fetch_message(message_id)
+        except discord.HTTPException:
+            return None
+        return next((a.url for a in msg.attachments if a.id == attachment_id), None)
+
+    async def download_media(self) -> None:
+        o = self.opts
+        downloader = media_mod.MediaDownloader(
+            self.arc, self.arc.media_dir, kinds=o.media_kinds, concurrency=o.media_concurrency,
+            max_bytes=o.max_file_bytes, refresh=self._refresh_attachment, opener=o.media_opener)
+        log.info("Downloading media (%s) into %s", ", ".join(o.media_kinds), self.arc.media_dir)
+        stats = await downloader.run()
+        log.info("Media done: %s", stats.summary())
+
     # -- orchestration ----------------------------------------------------- #
     async def run(self) -> None:
         run_id = self.arc.start_run()
         channels = await self.export_structure()
-        targets = self.message_channels(channels)
-        log.info("Exporting messages from %d text channels%s", len(targets),
-                 f" (max {self.limit} per channel)" if self.limit else "")
-
         results: list[dict] = []
         try:
+            await self.export_extras()
+            targets = self.message_channels(channels)
+            log.info("Exporting messages from %d text channels%s", len(targets),
+                     f" (max {self.limit} per channel)" if self.limit else "")
             for i, ch in enumerate(targets, 1):
                 log.info("[%d/%d] #%s", i, len(targets), ch.name)
                 results.append(await self.export_channel(ch))
+            if self.opts.threads:
+                results += await self.export_threads(channels)
+            if self.opts.members:
+                await self.export_members()
+            if self.opts.reactions:
+                await self.export_reaction_users()
+            if self.opts.media:
+                await self.download_media()
         finally:
             self.arc.finish_run(run_id, sum(r["new_messages"] for r in results))
 
         ok = sum(1 for r in results if r["status"] == "complete")
         total = sum(r["new_messages"] for r in results)
-        log.info("Finished: %d/%d channels complete, %d new messages. Database: %s",
+        log.info("Finished: %d/%d channels and threads complete, %d new messages. Database: %s",
                  ok, len(results), total, self.arc.path)
         for r in results:
             if r["status"] == "limited":
@@ -864,6 +1441,22 @@ def positive_int(value: str) -> int:
     return n
 
 
+def media_kinds_arg(value: str) -> tuple[str, ...]:
+    kinds = tuple(k.strip() for k in value.split(",") if k.strip())
+    unknown = [k for k in kinds if k not in media_mod.ALL_KINDS]
+    if not kinds or unknown:
+        raise argparse.ArgumentTypeError(
+            f"choose from: {', '.join(media_mod.ALL_KINDS)} (got {value!r})")
+    return kinds
+
+
+def positive_float(value: str) -> float:
+    n = float(value)
+    if n <= 0:
+        raise argparse.ArgumentTypeError("must be greater than 0")
+    return n
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Export a Discord server to a SQLite database.")
     p.add_argument("--token", help="Bot token (prefer the DISCORD_BOT_TOKEN env var)")
@@ -871,10 +1464,29 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--out", type=Path, default=Path("archive"),
                    help="Output directory; the database is <out>/<guild_id>.db")
     p.add_argument("--channels", type=int, nargs="+", default=[],
-                   help="Only export messages from these channel IDs (separate by a space)")
+                   help="Only export messages from these channel IDs")
     p.add_argument("--limit", type=positive_int, default=None, metavar="N",
                    help="Archive at most N messages per channel, oldest first (counting "
                         "already archived ones). Combine with --channels to cap one channel.")
+    p.add_argument("--no-threads", action="store_true",
+                   help="Skip threads and forum posts (exported by default)")
+    p.add_argument("--reactions", action="store_true",
+                   help="Also record WHO reacted (one extra request per message with reactions)")
+    p.add_argument("--members", action="store_true",
+                   help="Also snapshot server members (needs the Server Members Intent enabled "
+                        "for the bot in the Developer Portal)")
+    p.add_argument("--media", action="store_true",
+                   help="Download attachments, emojis, stickers, avatars and role icons into "
+                        "<out>/<guild_id>_media/ (resumable, de-duplicated)")
+    p.add_argument("--media-kinds", type=media_kinds_arg, default=media_mod.ALL_KINDS,
+                   metavar="LIST", help="With --media, which kinds to fetch, comma separated "
+                   f"(default: {','.join(media_mod.ALL_KINDS)})")
+    p.add_argument("--max-file-size", type=positive_float, default=None, metavar="MB",
+                   help="With --media, skip files larger than this many MB")
+    p.add_argument("--media-concurrency", type=positive_int, default=4, metavar="N",
+                   help="Parallel downloads (default 4)")
+    p.add_argument("--all", action="store_true", dest="everything",
+                   help="Shorthand for --media --reactions --members")
     p.add_argument("--checkpoint-every", type=int, default=200,
                    help="Messages per transaction/checkpoint (default 200)")
     p.add_argument("--fresh", action="store_true",
@@ -894,10 +1506,12 @@ async def amain(args: argparse.Namespace) -> int:
         log.error("--guild-id is required (or use --list-guilds).")
         return 2
 
-    # REST only: login() without connect() never opens a gateway connection, so
-    # intents have no effect. guilds=True (not privileged) just silences
-    # discord.py's "Guilds intent seems to be disabled" warning.
-    client = discord.Client(intents=discord.Intents(guilds=True))
+    want_members = args.members or args.everything
+    # REST only: login() without connect() never opens a gateway connection, so intents
+    # have no effect on traffic. guilds=True silences discord.py's "Guilds intent seems to be
+    # disabled" warning; members=True is required by Guild.fetch_members (and, separately,
+    # must be enabled for the bot in the Developer Portal).
+    client = discord.Client(intents=discord.Intents(guilds=True, members=want_members))
     try:
         await client.login(token)
     except discord.LoginFailure:
@@ -918,8 +1532,18 @@ async def amain(args: argparse.Namespace) -> int:
             return 1
 
         archive = Archive(args.out / f"{guild.id}.db")
+        options = Options(
+            threads=not args.no_threads,
+            reactions=args.reactions or args.everything,
+            members=want_members,
+            media=args.media or args.everything,
+            media_kinds=args.media_kinds,
+            max_file_bytes=int(args.max_file_size * 1048576) if args.max_file_size else None,
+            media_concurrency=args.media_concurrency,
+        )
         exporter = Exporter(guild, archive, set(args.channels),
-                            max(1, args.checkpoint_every), args.fresh, args.limit)
+                            max(1, args.checkpoint_every), args.fresh, args.limit,
+                            client=client, options=options)
         await exporter.run()
         return 0
     finally:
