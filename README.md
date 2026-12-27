@@ -1,8 +1,8 @@
 # yuri-extractor
 
-Archive a Discord server you own into a single, resumable **SQLite** database (plus an optional folder of downloaded media), with the long-term goal of migrating it to a self-hosted [Fluxer](https://fluxer.app) server.
+Archive a Discord server you own into a single, resumable **SQLite** database (plus an optional folder of downloaded media), and browse it in your web browser in a minimal Discord-like page.
 
-> **Status:** Phases 1 and 2 are implemented (full export: structure, messages, threads, reactions, members, media). The Fluxer importer is planned, see the [roadmap](#roadmap).
+> **Status:** the exporter (structure, messages, threads, reactions, members, media) and the web viewer are implemented, see the [roadmap](#roadmap).
 
 ## Features
 
@@ -13,6 +13,7 @@ Archive a Discord server you own into a single, resumable **SQLite** database (p
 - **Media downloads:** attachments, emojis, stickers, avatars and role icons, stored once per distinct file (SHA-256), refreshed automatically when Discord's CDN links expire
 - **Resumable and incremental:** stop at any time and rerun the same command, or rerun later to fetch only new messages
 - **Crash-safe:** messages and their checkpoint are committed in one transaction
+- **Web viewer:** browse the archive in a Discord-like page (channels, threads, forum posts, replies, embeds, audio/video/image attachments, reactions, pins, members, search), read-only and entirely local
 - **Verifiable:** `verify_archive.py` runs 34 consistency checks on the result
 - REST only: no gateway connection, so no presence or message intents beyond what is listed under [Setup](#setup)
 
@@ -27,7 +28,9 @@ yuri-extractor/
 ├── src/
 │   ├── extract_yuri.py     the exporter (CLI)
 │   ├── media.py            the media downloader
-│   └── verify_archive.py   archive verification (CLI)
+│   ├── verify_archive.py   archive verification (CLI)
+│   ├── view_archive.py     the web viewer server (CLI)
+│   └── viewer/             the viewer's page (index.html, app.js, markdown.js, style.css)
 ├── tests/                  unit tests, see TESTING.md
 ├── pytest.ini
 ├── requirements.txt
@@ -132,10 +135,46 @@ archive/
 
 The database maps every attachment, emoji, sticker, avatar and role icon to its file, see [the queries below](#example-queries).
 
+## Browsing the archive
+
+```bash
+python src/view_archive.py archive/123456789012345678.db --open
+```
+
+This starts a small local web server and opens the archive in your browser at `http://localhost:8000/`. It is strictly **read-only**, needs no extra packages, and reads the database and the `<guild_id>_media/` folder next to it.
+
+What you see: the server icon and name, channels grouped by category (private channels get a lock), threads nested under their channel, forum channels as a list of posts, and for each channel the message history with:
+
+- avatars, author colours (from member roles, if you exported members), Bot/Webhook tags, grouped consecutive messages, date separators
+- Discord markdown: bold, italics, underline, strikethrough, spoilers, code blocks, quotes, headings, lists, links, `@mentions`, `#channels`, custom emoji and timestamps
+- replies (click to jump to the original), edited marks, pins, system messages (joins, pins, ...)
+- embeds, images (click to enlarge), video and **audio players**, other files as download cards, stickers, forwarded messages
+- reactions (hover to see who reacted, if you exported them)
+- infinite scroll in both directions, links you can bookmark (`#/channel/<id>/<message id>`), a pinned-messages panel, a member list, and search (`from:name`, `has:image|video|audio|attachment|embed|link|pinned`, plus words)
+
+| Option | Description |
+|---|---|
+| `--port N` | Port to listen on. Default 8000. |
+| `--open` | Open the page in your browser. |
+| `--host ADDRESS` | Address to listen on. Default `127.0.0.1` (this computer only). |
+| `--password TEXT` | Ask for this password (any username). Also read from `VIEWER_PASSWORD`. |
+| `--offline` | Never contact the internet: no remote embed images, avatars or emoji. |
+| `--media-dir PATH` | Use a media folder other than `<db name>_media/`. |
+| `-v` | Log every request. |
+
+To try it without a Discord server: `python tests/demo_archive.py demo/9000.db` then `python src/view_archive.py demo/9000.db --open`.
+
+### Sharing and security
+
+- By default only your own computer can connect. To let other people on your network look, use `--host 0.0.0.0 --password something`; without a password the viewer prints a warning, because the archive contains private messages. Do not expose it to the internet.
+- The page loads no scripts from anywhere else and is served with a strict Content-Security-Policy. Uploaded files are served with `nosniff`, sandboxed, and anything that is not an image, audio or video is forced to download, so a malicious `.html` or `.svg` in your archive cannot run in the viewer.
+- Without `--offline`, the browser may fetch remote images itself: images in embeds, and media you did not download (links to Discord's CDN, which expire for attachments). That reveals your IP address to those servers. Download media with `--media` for a fully local archive, and use `--offline` to guarantee nothing is requested.
+- Search is a plain case-insensitive substring search over message text. It is fast enough for archives of hundreds of thousands of messages.
+- The viewer needs a schema v2 archive. Run `extract_yuri.py` once on an older archive to upgrade it.
+
 ## Database schema
 
 The schema is versioned with `PRAGMA user_version` (currently `2`). The diagram renders natively on GitHub.
-Alternatively, a diagram rendered using `mermaid.live` can be viewed by opening `db-schema-diagram.svg`.
 
 ```mermaid
 erDiagram
@@ -442,7 +481,7 @@ No network, token or Discord server is needed. See [TESTING.md](TESTING.md).
 - Edits and deletions of messages that are already archived are not re-synced.
 - Discord's CDN links expire. Run `--media` while the server still exists: media that is no longer reachable (deleted messages, deleted emojis) ends up as `failed`.
 - Member data needs the privileged Server Members Intent, and a bot in 100+ servers needs Discord's approval for privileged intents.
-- Fluxer is a young project, so the importer will have to follow its API as it changes.
+- The viewer shows what was archived: images and files you did not download (`--media`) appear as "not downloaded" cards, and images inside embeds are only available online. Lottie stickers cannot be displayed. Voice, polls and message components are not shown.
 
 ## Privacy
 
@@ -452,9 +491,9 @@ An archive contains other people's messages, names, avatars and possibly files. 
 
 - [x] **Phase 1:** exporter MVP (structure, messages, resumable SQLite storage)
 - [x] **Phase 2:** full-fidelity export (media downloads, emojis and stickers, threads and forum posts, reaction users, member snapshot, scheduled events)
-- [ ] **Phase 3:** Fluxer importer (structure, message replay, ID remapping, mentions and replies)
-- [ ] **Phase 4:** fidelity and robustness (dry runs, limits handling, progress UI, large-server testing)
-- [ ] **Phase 5:** packaging (setup wizard, Docker image, static HTML viewer, incremental sync)
+- [x] **Phase 3:** web viewer (local, read-only, Discord-like)
+- [ ] **Phase 4:** viewer polish (full-text search index, light theme, per-channel media gallery, jump-to-date)
+- [ ] **Phase 5:** packaging (static HTML export you can host or zip, Docker image, setup wizard)
 
 ## License
 
