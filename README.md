@@ -1,42 +1,69 @@
-# discord-archiver
+# yuri-extractor
 
-Archive a Discord server you own into a single, resumable **SQLite** database, with the long-term goal of migrating it to a self-hosted [Fluxer](https://fluxer.app) server.
+Archive a Discord server you own into a single, resumable **SQLite** database (plus an optional folder of downloaded media), with the long-term goal of migrating it to a self-hosted [Fluxer](https://fluxer.app) server.
 
-> **Status:** Phase 1 (exporter MVP) is implemented. Media downloads, threads, emojis and the Fluxer importer are planned. See the [roadmap](#roadmap).
+> **Status:** Phases 1 and 2 are implemented (full export: structure, messages, threads, reactions, members, media). The Fluxer importer is planned, see the [roadmap](#roadmap).
 
 ## Features
 
-- Exports server metadata, roles, channels/categories and permission overwrites
-- Exports full message history: authors, timestamps, edits, replies, pins, mentions, attachments metadata, embeds, stickers, reaction counts, system messages and forwarded-message snapshots
-- **Resumable and incremental:** stop at any time, rerun the same command to continue, or rerun later to fetch only new messages
+- **Server structure:** settings, roles, channels and categories with permission overwrites, custom emojis and stickers, scheduled events, webhook metadata (never tokens)
+- **Messages:** authors, timestamps, edits, replies, pins, mentions, attachments metadata, embeds, stickers, reaction counts, system messages, forwarded-message snapshots
+- **Threads and forum posts:** active and archived, with their messages
+- **Optional extras:** who reacted (`--reactions`), a member snapshot (`--members`), downloaded media (`--media`)
+- **Media downloads:** attachments, emojis, stickers, avatars and role icons, stored once per distinct file (SHA-256), refreshed automatically when Discord's CDN links expire
+- **Resumable and incremental:** stop at any time and rerun the same command, or rerun later to fetch only new messages
 - **Crash-safe:** messages and their checkpoint are committed in one transaction
-- **Single-file output:** everything lives in `<out>/<guild_id>.db`
-- REST only: no gateway connection, so no member or presence intents are required
+- **Verifiable:** `verify_archive.py` runs 34 consistency checks on the result
+- REST only: no gateway connection, so no presence or message intents beyond what is listed under [Setup](#setup)
 
 ## Terms of Service
 
 This tool authenticates with an official **bot token** that you invite to your own server. It does **not** support user tokens: automating a user account ("self-botting") violates Discord's Terms of Service and can get your account banned.
 
+## Project layout
+
+```
+yuri-extractor/
+├── src/
+│   ├── extract_yuri.py     the exporter (CLI)
+│   ├── media.py            the media downloader
+│   └── verify_archive.py   archive verification (CLI)
+├── tests/                  unit tests, see TESTING.md
+├── pytest.ini
+├── requirements.txt
+└── requirements-dev.txt
+```
+
 ## Requirements
 
 - Python 3.10+
-- [`discord.py`](https://pypi.org/project/discord.py/) 2.4+
+- [`discord.py`](https://pypi.org/project/discord.py/) 2.4+ (this also provides `aiohttp`, used for downloads)
 
 ```bash
+python -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
 ## Setup
 
 1. Create an application in the [Discord Developer Portal](https://discord.com/developers/applications) and add a **Bot**.
-2. Under **Bot → Privileged Gateway Intents**, enable **Message Content Intent**. Without it, message bodies are returned empty.
+2. Under **Bot → Privileged Gateway Intents**, enable:
+   - **Message Content Intent** (required, otherwise message bodies are returned empty)
+   - **Server Members Intent** (only if you want `--members`)
 3. Invite the bot to your server (replace `YOUR_APP_ID`):
 
    ```
    https://discord.com/oauth2/authorize?client_id=YOUR_APP_ID&scope=bot&permissions=66560
    ```
 
-   `66560` = *View Channels* + *Read Message History*. The bot also needs access to any private channels you want archived.
+   `66560` = *View Channels* + *Read Message History*, which is enough for everything except the optional items below. The bot also needs access to any private channels you want archived.
+
+   | Optional permission | Needed for |
+   |---|---|
+   | Manage Threads | private archived threads |
+   | Manage Webhooks | webhook metadata (skipped without it) |
+
 4. Copy the bot token and export it:
 
    ```bash
@@ -47,36 +74,67 @@ pip install -r requirements.txt
 
 ```bash
 # Find your server ID
-python extract_yuri.py --list-guilds
+python src/extract_yuri.py --list-guilds
 
-# Export everything
-python extract_yuri.py --guild-id 123456789012345678 --out ./archive
+# Messages, threads, emojis, stickers, events: no media, no reactor lists
+python src/extract_yuri.py --guild-id 123456789012345678 --out ./archive
 
-# Only some channels
-python extract_yuri.py --guild-id 123456789012345678 --channels 111 222
+# Everything: also downloads media, records who reacted, snapshots members
+python src/extract_yuri.py --guild-id 123456789012345678 --out ./archive --all
 
-# Re-export selected channels from scratch
-python extract_yuri.py --guild-id 123456789012345678 --channels 111 --fresh
+# One channel, first 500 messages only
+python src/extract_yuri.py --guild-id 123456789012345678 --channels 111 --limit 500
+
+# Media only up to 25 MB, attachments and emojis only
+python src/extract_yuri.py --guild-id 123456789012345678 --media \
+    --media-kinds attachment,emoji --max-file-size 25
+
+# Check the result
+python src/verify_archive.py archive/123456789012345678.db
 ```
 
 | Option | Description |
 |---|---|
 | `--token` | Bot token. Prefer the `DISCORD_BOT_TOKEN` env var so it stays out of shell history. |
 | `--guild-id` | ID of the server to export. |
-| `--out` | Output directory. The database is `<out>/<guild_id>.db`. Default: `archive`. |
-| `--channels` | Only export messages from these channel IDs. |
-| `--checkpoint-every` | Messages per transaction and checkpoint. Default: `200`. |
+| `--out` | Output directory. Default: `archive`. The database is `<out>/<guild_id>.db`, media goes in `<out>/<guild_id>_media/`. |
+| `--channels` | Only export these channel IDs. Threads of a selected channel are included; a thread ID can also be given directly. |
+| `--limit N` | Archive at most N messages per channel or thread, oldest first, counting messages already archived. Never deletes anything. |
+| `--no-threads` | Skip threads and forum posts (they are exported by default). |
+| `--reactions` | Also record who reacted. One extra request per message that has reactions. |
+| `--members` | Also snapshot members (nickname, join date, roles). Needs the Server Members Intent. |
+| `--media` | Download attachments, emojis, stickers, avatars and role icons. |
+| `--media-kinds LIST` | With `--media`: comma-separated subset of `attachment,emoji,sticker,avatar,role_icon`. |
+| `--max-file-size MB` | With `--media`: skip larger files (they stay marked `skipped` and are retried if you raise the limit). |
+| `--media-concurrency N` | Parallel downloads. Default 4. |
+| `--all` | Shorthand for `--media --reactions --members`. |
 | `--fresh` | Delete and re-export already archived messages of the selected channels. |
+| `--checkpoint-every` | Messages per transaction and checkpoint. Default 200. |
 | `--list-guilds` | List the servers the bot is in, then exit. |
 | `-v`, `--verbose` | Debug logging. |
 
 ### How resuming works
 
-The resume point for each channel is the newest message already stored in `messages`. Rerunning the command asks Discord only for messages newer than that, so the same command works for both resuming an interrupted run and for incremental updates. Edits and deletions of messages that are already archived are **not** re-synced.
+- **Messages:** the resume point of each channel or thread is the newest message already stored. Rerunning asks Discord only for newer messages, so the same command resumes an interrupted run and also does incremental updates. Edits and deletions of already archived messages are **not** re-synced.
+- **Reaction users:** reactions are tracked individually (`users_fetched`), so an interrupted `--reactions` run continues where it stopped, and you can add `--reactions` to an archive made without it.
+- **Media:** every item that is not `ok` (pending, failed, skipped) is retried on the next `--media` run. Discord's attachment links expire after a while, so for older attachments the message is fetched again to obtain a fresh link.
+- **Upgrading from an older version:** the database is migrated in place on first open. A copy of the old file is saved as `<name>.db.v1.bak` first.
+
+### Media storage
+
+```
+archive/
+├── 123456789012345678.db
+└── 123456789012345678_media/
+    ├── ab/abcdef0123...89.png      named by SHA-256, stored once however often it is used
+    └── ...
+```
+
+The database maps every attachment, emoji, sticker, avatar and role icon to its file, see [the queries below](#example-queries).
 
 ## Database schema
 
-The schema is versioned with `PRAGMA user_version` (currently `1`). The diagram below renders natively on GitHub.
+The schema is versioned with `PRAGMA user_version` (currently `2`). The diagram renders natively on GitHub.
 
 ```mermaid
 erDiagram
@@ -85,39 +143,31 @@ erDiagram
         TEXT name
         TEXT description
         INTEGER owner_id
-        TEXT created_at
         TEXT features "JSON array"
         INTEGER system_channel_id
-        INTEGER rules_channel_id
     }
 
     guild_assets {
         TEXT kind PK "icon, banner, splash"
         TEXT filename
-        TEXT content_type
         BLOB data
     }
 
     roles {
         INTEGER id PK
         TEXT name
-        INTEGER color
         INTEGER position
         TEXT permissions "decimal bitfield"
-        INTEGER managed
         INTEGER is_default "the everyone role"
-        TEXT tags "JSON object"
+        TEXT icon_url
     }
 
     channels {
         INTEGER id PK
         TEXT name
         TEXT type
-        INTEGER position
         INTEGER category_id
         TEXT topic
-        INTEGER nsfw
-        INTEGER slowmode_delay
         TEXT available_tags "JSON, forum channels"
     }
 
@@ -129,6 +179,48 @@ erDiagram
         TEXT deny "decimal bitfield"
     }
 
+    emojis {
+        INTEGER id PK
+        TEXT name
+        INTEGER animated
+        TEXT role_ids "JSON array"
+        TEXT url
+    }
+
+    stickers {
+        INTEGER id PK
+        TEXT name
+        TEXT emoji
+        TEXT format
+        TEXT url
+    }
+
+    scheduled_events {
+        INTEGER id PK
+        TEXT name
+        TEXT start_time
+        TEXT status
+        TEXT location
+        INTEGER user_count
+    }
+
+    webhooks {
+        INTEGER id PK
+        TEXT name
+        INTEGER channel_id
+        TEXT type
+    }
+
+    threads {
+        INTEGER id PK "also the channel_id of its messages"
+        INTEGER parent_id
+        TEXT name
+        TEXT type
+        INTEGER archived
+        INTEGER locked
+        TEXT applied_tags "JSON, forum posts"
+    }
+
     users {
         INTEGER id PK
         TEXT name
@@ -136,18 +228,29 @@ erDiagram
         INTEGER bot
         TEXT avatar_hash
         TEXT avatar_url
-        TEXT updated_at "latest snapshot"
+    }
+
+    members {
+        INTEGER user_id PK
+        TEXT nick
+        TEXT joined_at
+        TEXT premium_since
+        INTEGER pending
+    }
+
+    member_roles {
+        INTEGER user_id PK, FK
+        INTEGER role_id PK
     }
 
     messages {
         INTEGER id PK "snowflake, ordered by time"
-        INTEGER channel_id
+        INTEGER channel_id "channel or thread id"
         TEXT type
         TEXT created_at
         TEXT edited_at
         INTEGER author_id
         TEXT author_name "denormalised on purpose"
-        TEXT author_avatar_url
         INTEGER webhook_id
         TEXT content
         TEXT system_content
@@ -170,42 +273,57 @@ erDiagram
         TEXT url
         INTEGER size
         TEXT content_type
-        TEXT local_path "reserved for Phase 2"
-        TEXT downloaded_at "reserved for Phase 2"
     }
 
     message_stickers {
         INTEGER message_id PK, FK
         INTEGER sticker_id PK
         TEXT name
-        TEXT format
     }
 
     message_reactions {
         INTEGER message_id PK, FK
         TEXT emoji_key PK "c:id or u:char"
-        INTEGER emoji_id
         TEXT emoji_name
-        INTEGER animated
         INTEGER count
-        INTEGER me
+        INTEGER users_fetched "0 todo, 1 done, 2 message gone"
+    }
+
+    reaction_users {
+        INTEGER message_id PK, FK
+        TEXT emoji_key PK, FK
+        INTEGER user_id PK
+    }
+
+    media_items {
+        TEXT kind PK "attachment, emoji, sticker, avatar, role_icon"
+        TEXT ref PK "id, avatar hash or icon url path"
+        TEXT url
+        TEXT status "pending, ok, failed, skipped"
+        TEXT sha256 FK
+        TEXT error
+    }
+
+    media_files {
+        TEXT sha256 PK
+        INTEGER size
+        TEXT content_type
+        TEXT path "relative to the media folder"
     }
 
     export_state {
-        INTEGER channel_id PK
+        INTEGER channel_id PK "channel or thread id"
         TEXT channel_name
-        TEXT status "partial, complete, forbidden, error"
+        TEXT status "partial, limited, complete, forbidden, error"
         INTEGER last_message_id
         INTEGER message_count
         TEXT error
-        TEXT updated_at
     }
 
     runs {
         INTEGER id PK
         TEXT started_at
         TEXT finished_at
-        TEXT tool_version
         INTEGER new_messages
     }
 
@@ -216,70 +334,123 @@ erDiagram
 
     channels ||--o{ channel_overwrites : "cascade delete"
     channels |o..o{ channels : "category_id"
+    channels ||..o{ threads : "parent_id"
     channels ||..o{ messages : "channel_id, no FK"
+    threads ||..o{ messages : "channel_id, no FK"
     channels ||..o| export_state : "channel_id"
+    threads ||..o| export_state : "channel_id"
     users ||..o{ messages : "author_id, no FK"
+    users ||..o| members : "user_id"
+    members ||--o{ member_roles : "cascade delete"
     messages |o..o{ messages : "ref_message_id"
     messages ||--o{ message_mentions : "cascade delete"
     messages ||--o{ attachments : "cascade delete"
     messages ||--o{ message_stickers : "cascade delete"
     messages ||--o{ message_reactions : "cascade delete"
+    message_reactions ||--o{ reaction_users : "cascade delete"
+    users ||..o{ reaction_users : "user_id"
+    attachments ||..o| media_items : "kind attachment, ref id"
+    emojis ||..o| media_items : "kind emoji, ref id"
+    stickers ||..o| media_items : "kind sticker, ref id"
+    media_files ||--o{ media_items : "sha256"
 ```
 
-*Solid lines are enforced foreign keys. Dotted lines are logical references that are intentionally not enforced, so a message can be archived even if its author, channel or reply target is not in the database. The `guild` table is shown with a subset of its columns, see `SCHEMA_SQL` in `extract_yuri.py` for the full definition.*
+*Solid lines are enforced foreign keys. Dotted lines are logical references that are intentionally not enforced, so a message can be archived even if its author, channel or reply target is not in the database. Some tables are shown with a subset of their columns, see `SCHEMA_SQL` and `NEW_TABLES_SQL` in `src/extract_yuri.py` for the full definitions.*
 
 ### Conventions
 
 - **Snowflake IDs are `INTEGER`.** They fit in SQLite's signed 64-bit range, and sorting by ID sorts by time.
 - **Permission bitfields are `TEXT`** (decimal strings) so they cannot overflow and survive round-trips through JavaScript.
 - **Timestamps are ISO-8601 UTC text.**
+- **Threads are channels as far as messages go:** a thread's messages are stored in `messages` with `channel_id` set to the thread's ID, and its resume state is in `export_state`.
 - **Author fields on `messages` are denormalised.** Webhook messages carry a per-message name and avatar that a single row in `users` cannot represent. `users` holds the latest snapshot per real user, and webhook identities are not written to it.
-- **`message_mentions.target_id` is polymorphic**, interpreted according to `kind`.
-- **`channel_overwrites.target_id`** refers to a role or a user depending on `target_type`.
-- **Structure tables** (`guild`, `roles`, `channels`, `channel_overwrites`) are replaced with a fresh snapshot on every run. **Message tables** only ever grow, unless you use `--fresh`.
+- **`message_mentions.target_id` is polymorphic**, interpreted according to `kind`. **`channel_overwrites.target_id`** refers to a role or a user depending on `target_type`.
+- **Media is content-addressed.** `media_items` lists every referenced asset and its download status; finished items point at a row in `media_files`, so ten emojis with identical images share one file.
+- **Structure tables** (`guild`, `roles`, `channels`, `channel_overwrites`, `emojis`, `stickers`, `scheduled_events`, `webhooks`, `members`) are replaced with a fresh snapshot on every run. **Message tables** only ever grow, unless you use `--fresh`. `threads` are updated in place.
+- **Webhook tokens are never stored.** The `webhooks` table has no column that could hold one.
+- `attachments.local_path` and `attachments.downloaded_at` are unused since schema v2 (see `media_items`); they are kept to avoid rebuilding the table.
 
 ### Example queries
 
 ```sql
--- Progress per channel
+-- Progress per channel and thread
 SELECT channel_name, status, message_count FROM export_state;
 
--- Busiest channels
-SELECT c.name, COUNT(*) AS messages
-FROM messages m JOIN channels c ON c.id = m.channel_id
-GROUP BY c.id ORDER BY messages DESC;
+-- Busiest channels (threads are counted under their own names)
+SELECT COALESCE(c.name, t.name) AS name, COUNT(*) AS messages
+FROM messages m
+LEFT JOIN channels c ON c.id = m.channel_id
+LEFT JOIN threads t ON t.id = m.channel_id
+GROUP BY m.channel_id ORDER BY messages DESC;
 
--- Top reactions
-SELECT emoji_name, SUM(count) AS total
-FROM message_reactions GROUP BY emoji_key ORDER BY total DESC LIMIT 10;
+-- Every attachment with its downloaded file
+SELECT m.id AS message, a.filename, f.path
+FROM attachments a
+JOIN messages m ON m.id = a.message_id
+JOIN media_items i ON i.kind = 'attachment' AND i.ref = CAST(a.id AS TEXT)
+JOIN media_files f ON f.sha256 = i.sha256;
 
--- Messages with images
-SELECT m.id, m.author_name, a.filename
-FROM attachments a JOIN messages m ON m.id = a.message_id
-WHERE a.content_type LIKE 'image/%';
+-- Who reacted with what, most popular reactors first
+SELECT u.name, COUNT(*) AS reactions
+FROM reaction_users r JOIN users u ON u.id = r.user_id
+GROUP BY u.id ORDER BY reactions DESC LIMIT 10;
+
+-- Forum posts and their tags
+SELECT t.name, t.applied_tags, t.archived FROM threads t
+JOIN channels c ON c.id = t.parent_id WHERE c.type = 'forum';
+
+-- Members and their roles
+SELECT COALESCE(m.nick, u.name) AS member, GROUP_CONCAT(r.name, ', ') AS roles
+FROM members m JOIN users u ON u.id = m.user_id
+LEFT JOIN member_roles mr ON mr.user_id = m.user_id
+LEFT JOIN roles r ON r.id = mr.role_id GROUP BY m.user_id;
+
+-- Media that did not download
+SELECT kind, status, error, COUNT(*) FROM media_items WHERE status != 'ok' GROUP BY 1, 2, 3;
 
 -- Embed titles (JSON)
 SELECT m.id, json_extract(e.value, '$.title') AS title
-FROM messages m, json_each(m.embeds) e
-WHERE m.embeds IS NOT NULL;
+FROM messages m, json_each(m.embeds) e WHERE m.embeds IS NOT NULL;
 ```
+
+## Verifying an archive
+
+```bash
+python src/verify_archive.py archive/<guild_id>.db            # checks, read-only
+python src/verify_archive.py archive/<guild_id>.db --deep     # also re-hash every downloaded file
+python src/verify_archive.py archive/<guild_id>.db --strict   # warnings fail too
+python src/verify_archive.py --sql > checks.sql               # the queries, to run by hand
+```
+
+Exit codes: `0` ok, `1` failed checks, `2` not an archive. Errors mean the archive is inconsistent, warnings point at things to look at (unfinished channels, media still missing, a missing Message Content Intent), info lines are just facts. The full list of checks is in [TESTING.md](TESTING.md).
+
+## Testing
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+No network, token or Discord server is needed. See [TESTING.md](TESTING.md).
 
 ## Limitations
 
-- Only text and announcement channels are exported so far. Voice channel chat, DMs and anything the bot cannot see are not included.
-- Reactions are stored as counts only. Who reacted is planned for Phase 2.
-- Attachment URLs on Discord's CDN expire. Until Phase 2 downloads the files, archived attachment links will eventually stop working.
-- Member nicknames and roles per member need the privileged Server Members intent and are not exported yet.
-- Polls, components, scheduled events and server emojis/stickers are not exported yet.
+- Only text and announcement channels, their threads, and forum posts are exported. Voice channel chat and DMs are not.
+- Reactions are stored as counts plus (with `--reactions`) the list of who reacted. The two can differ slightly if people reacted between the two steps.
+- Webhook avatars, polls, message components and server invites are not exported.
+- Edits and deletions of messages that are already archived are not re-synced.
+- Discord's CDN links expire. Run `--media` while the server still exists: media that is no longer reachable (deleted messages, deleted emojis) ends up as `failed`.
+- Member data needs the privileged Server Members Intent, and a bot in 100+ servers needs Discord's approval for privileged intents.
+- Fluxer is a young project, so the importer will have to follow its API as it changes.
 
 ## Privacy
 
-An archive contains other people's messages. Tell your members before archiving, and plan how you will honour deletion or opt-out requests (for example GDPR requests). Keep the `.db` file somewhere private and never commit it to a repository.
+An archive contains other people's messages, names, avatars and possibly files. Tell your members before archiving, and plan how you will honour deletion or opt-out requests (for example GDPR requests). Keep the `.db` file and the media folder somewhere private and never commit them to a repository (the included `.gitignore` excludes them).
 
 ## Roadmap
 
 - [x] **Phase 1:** exporter MVP (structure, messages, resumable SQLite storage)
-- [ ] **Phase 2:** full-fidelity export (attachment and emoji downloads, threads and forum posts, reaction users, member snapshot, scheduled events)
+- [x] **Phase 2:** full-fidelity export (media downloads, emojis and stickers, threads and forum posts, reaction users, member snapshot, scheduled events)
 - [ ] **Phase 3:** Fluxer importer (structure, message replay, ID remapping, mentions and replies)
 - [ ] **Phase 4:** fidelity and robustness (dry runs, limits handling, progress UI, large-server testing)
 - [ ] **Phase 5:** packaging (setup wizard, Docker image, static HTML viewer, incremental sync)
