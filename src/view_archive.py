@@ -727,6 +727,23 @@ class Handler(BaseHTTPRequestHandler):
                 remaining -= len(chunk)
 
 
+class ViewerServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address) -> None:
+        """Browsers reset idle keep-alive connections all the time (reload, closed tab):
+        that is normal, not an error worth a stack trace."""
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionError, TimeoutError)):
+            log.debug("Connection from %s ended: %s", client_address[0], exc)
+            return
+        super().handle_error(request, client_address)
+
+
+def make_server(reader: ArchiveReader, host: str = "127.0.0.1", port: int = 8000,
+                password: Optional[str] = None) -> ThreadingHTTPServer:
+    handler = type("BoundHandler", (Handler,), {"reader": reader, "password": password})
+    return ViewerServer((host, port), handler)
 def make_server(reader: ArchiveReader, host: str = "127.0.0.1", port: int = 8000,
                 password: Optional[str] = None) -> ThreadingHTTPServer:
     handler = type("BoundHandler", (Handler,), {"reader": reader, "password": password})
