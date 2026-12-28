@@ -464,7 +464,7 @@ python src/verify_archive.py archive/<guild_id>.db --strict   # warnings fail to
 python src/verify_archive.py --sql > checks.sql               # the queries, to run by hand
 ```
 
-Exit codes: `0` ok, `1` failed checks, `2` not an archive. Errors mean the archive is inconsistent, warnings point at things to look at (unfinished channels, media still missing, a missing Message Content Intent), info lines are just facts. The full list of checks is in [TESTING.md](TESTING.md).
+Exit codes: `0` ok, `1` failed checks, `2` not an archive. Errors mean the archive is inconsistent, warnings point at things to look at (unfinished channels, media still missing, a missing Message Content Intent), info lines are just facts. The full list of checks is in [TESTING.md](tests/TESTING.md).
 
 ## Testing
 
@@ -473,7 +473,7 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-No network, token or Discord server is needed. See [TESTING.md](TESTING.md).
+No network, token or Discord server is needed. See [TESTING.md](tests/TESTING.md).
 
 ## Limitations
 
