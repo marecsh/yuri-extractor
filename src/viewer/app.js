@@ -5,6 +5,7 @@
 (function () {
   "use strict";
   const MD = window.DiscordMarkdown;
+  const SEARCH = window.ArchiveSearch;
   const CDN = "https://cdn.discordapp.com";
   const GROUP_MS = 7 * 60 * 1000;
   const NORMAL_TYPES = new Set(["default", "reply", "chat_input_command", "context_menu_command"]);
@@ -26,7 +27,7 @@
   };
   const state = {
     guild: null, tree: null, nodes: new Map(), mentions: { users: {}, roles: {}, channels: {} },
-    view: null, token: 0, panel: null, current: null, galleryKind: "", galleryToken: 0, collapsed: new Set(),
+    view: null, token: 0, panel: null, current: null, galleryKind: "", galleryToken: 0, searchToken: 0, collapsed: new Set(),
   };
 
   // ------------------------------------------------------------------------ helpers
@@ -618,37 +619,70 @@
     } catch (err) { els.panel.append(h("div", { class: "empty", text: err.message })); }
   }
 
-  function parseSearch(text) {
-    const out = { q: text, author: "", has: "" };
-    out.q = text.replace(/\bfrom:(\S+)/i, (m, a) => { out.author = a; return ""; })
-                .replace(/\bhas:(\w+)/i, (m, w) => { out.has = w.toLowerCase(); return ""; }).trim();
-    return out;
+  const snowflakeAt = (date) => String(BigInt(Math.max(0, date.getTime() - 1420070400000)) << 22n);
+
+  // Turns the typed text into API parameters; throws with a message for the reader.
+  function searchParams(text) {
+    const { q, filters } = SEARCH.parse(text);
+    const qs = new URLSearchParams({ q, author: filters.from || "", mentions: filters.mentions || "",
+                                     has: (filters.has || "").toLowerCase() });
+    if (filters.in) {
+      const wanted = filters.in.replace(/^#/, "").toLowerCase();
+      const node = [...state.nodes.values()].find((n) => n.name.toLowerCase() === wanted);
+      if (!node) throw new Error("No channel called " + filters.in);
+      qs.set("channel_id", node.id);
+    }
+    const min = [], max = [];
+    for (const key of ["before", "during", "after"]) {
+      if (filters[key] === undefined) continue;
+      const range = SEARCH.dateRange(filters[key]);
+      if (!range) throw new Error(key + ": needs a date such as 2026-03-14");
+      if (key === "before") max.push(range[0]);
+      else if (key === "after") min.push(range[1]);
+      else { min.push(range[0]); max.push(range[1]); }
+    }
+    if (min.length) qs.set("min_id", snowflakeAt(new Date(Math.max(...min))));
+    if (max.length) qs.set("max_id", snowflakeAt(new Date(Math.min(...max))));
+    return qs;
   }
 
+  let authors = null;
+  const suggestions = SEARCH.attach(els.search, $("#search-suggestions"), {
+    users: () => authors || (authors = api("/api/authors").then((d) => d.authors)
+      .catch((err) => { authors = null; console.error(err); return []; })),
+    // A forum holds no messages itself (its posts do), so it is not offered.
+    channels: () => [...state.nodes.values()].filter((n) => n.type !== "forum" && n.type !== "media").map((n) => n.name),
+  });
+
   async function runSearch(text, before) {
-    const s = parseSearch(text);
-    if (!s.q && !s.author && !s.has) return;
+    if (!text) return;
+    const token = ++state.searchToken;
+    const stale = () => token !== state.searchToken || state.panel !== "search";   // closed or replaced
+    const note = (message) => els.panel.replaceChildren(h("div", { class: "empty", text: message }));
     if (!before) { setPanel("search"); els.panel.replaceChildren(h("div", { class: "panel-title", text: "Searching\u2026" })); }
-    const qs = new URLSearchParams({ q: s.q, author: s.author, has: s.has });
-    if (before) qs.set("before", before);
     try {
+      const qs = searchParams(text);
+      if (before) qs.set("before", before);
       const data = await api("/api/search?" + qs);
+      if (stale()) return;
       mergeMentions(data.mentions);
       if (!before) els.panel.replaceChildren(h("div", { class: "panel-title", text: "Search results" }));
       els.panel.querySelector(".more")?.remove();
-      if (!data.messages.length && !before) els.panel.append(h("div", { class: "empty", text: "No results. Try from:name or has:image." }));
+      if (!data.messages.length && !before) els.panel.append(h("div", { class: "empty", text: "No results." }));
       for (const m of data.messages) els.panel.append(panelMessage(m, true));
       if (data.has_more) {
         const last = data.messages[data.messages.length - 1].id;
         els.panel.append(h("div", { class: "empty more" }, h("button", { class: "icon-btn", "data-search-more": last, "data-search-text": text, text: "Load more" })));
       }
-    } catch (err) { els.panel.replaceChildren(h("div", { class: "empty", text: err.message })); }
+    } catch (err) { if (!stale()) note(err.message); }
   }
 
   // ------------------------------------------------------------------------- events
   document.addEventListener("click", (ev) => {
     const t = ev.target;
     const closest = (sel) => (t.closest ? t.closest(sel) : null);
+    // A click anywhere outside the results and the search box hides the results, and still does its job.
+    if (state.panel === "search" && !closest("#side-panel") && !closest("#search-form") && !closest("#lightbox")) setPanel(null);
     const spoiler = closest(".spoiler");
     if (spoiler && !spoiler.classList.contains("revealed")) { spoiler.classList.add("revealed"); ev.preventDefault(); return; }
     const hiddenTile = closest(".tile.spoilered");

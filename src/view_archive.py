@@ -55,6 +55,7 @@ STATIC_FILES = {
     "index.html": "text/html; charset=utf-8",
     "app.js": "text/javascript; charset=utf-8",
     "markdown.js": "text/javascript; charset=utf-8",
+    "search.js": "text/javascript; charset=utf-8",
     "theme.js": "text/javascript; charset=utf-8",
     "style.css": "text/css; charset=utf-8",
 }
@@ -369,10 +370,12 @@ class ArchiveReader:
                              (channel_id, channel_id)))
 
     def search(self, q: str = "", channel_id: Optional[int] = None, author: str = "",
-               has: str = "", before: Optional[int] = None, limit: int = 25) -> dict:
-        q, author = q.strip(), author.strip()
-        if not (q or author or has):
-            raise BadRequest("Give a search term, an author or a 'has' filter")
+               has: str = "", before: Optional[int] = None, limit: int = 25,
+               mentions: str = "", min_id: Optional[int] = None, max_id: Optional[int] = None) -> dict:
+        q, author, mentions = q.strip(), author.strip(), mentions.strip()
+        if not (q or author or has or mentions or channel_id is not None
+                or min_id is not None or max_id is not None):
+            raise BadRequest("Give a search term or a filter")
         if has and has not in ("attachment", "image", "video", "audio", "embed", "link", "pinned"):
             raise BadRequest("has must be attachment, image, video, audio, embed, link or pinned")
         limit = max(1, min(int(limit), 50))
@@ -393,6 +396,19 @@ class ArchiveReader:
         if before is not None:
             where.append("m.id < ?")
             params.append(before)
+        if min_id is not None:
+            where.append("m.id >= ?")
+            params.append(min_id)
+        if max_id is not None:
+            where.append("m.id < ?")
+            params.append(max_id)
+        if mentions:
+            where.append(
+                "EXISTS (SELECT 1 FROM message_mentions mm JOIN users u ON u.id = mm.target_id "
+                "LEFT JOIN members mb ON mb.user_id = u.id "
+                "WHERE mm.message_id = m.id AND mm.kind = 'user' AND (u.name LIKE ? ESCAPE '\\' "
+                "OR u.global_name LIKE ? ESCAPE '\\' OR mb.nick LIKE ? ESCAPE '\\'))")
+            params += [like_pattern(mentions)] * 3
         att = "EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id{})"
         where.append({
             "": "1", "attachment": att.format(""),
@@ -410,6 +426,12 @@ class ArchiveReader:
             m["channel_name"] = names.get(int(m["channel_id"]), "unknown")
         out["has_more"] = has_more
         return out
+
+    def authors(self) -> dict:
+        """Names that have posted, busiest first: the suggestions for from: and mentions:."""
+        rows = self.all("SELECT author_name AS name FROM messages GROUP BY author_name "
+                        "ORDER BY COUNT(*) DESC, author_name")
+        return {"authors": [{"name": r["name"]} for r in rows]}
 
     def _channel_names(self, ids: set[int]) -> dict[int, str]:
         if not ids:
@@ -740,7 +762,11 @@ class Handler(BaseHTTPRequestHandler):
             if route == "search":
                 return self._json(r.search(
                     q("q"), snowflake_arg(q("channel_id"), "channel_id"), q("author"), q("has"),
-                    snowflake_arg(q("before"), "before"), int(q("limit", "25") or 25)))
+                    snowflake_arg(q("before"), "before"), int(q("limit", "25") or 25),
+                    q("mentions"), snowflake_arg(q("min_id"), "min_id"),
+                    snowflake_arg(q("max_id"), "max_id")))
+            if route == "authors":
+                return self._json(r.authors())
             m = re.fullmatch(r"channels/(\d+)/messages", route)
             if m:
                 return self._json(r.messages(

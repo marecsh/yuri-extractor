@@ -152,3 +152,16 @@ def test_http_routes(demo):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_search_filters(demo):
+    path, ids = demo
+    reader = va.ArchiveReader(path)
+    found = reader.search(mentions="alice")["messages"]
+    assert [m["id"] for m in found] == [str(ids["reply"])]
+    window = reader.search(min_id=ids["embed"], max_id=ids["files"] + 1)["messages"]
+    assert [m["id"] for m in window] == [str(ids["files"]), str(ids["embed"])]
+    assert reader.search(channel_id=11)["messages"][0]["id"] == str(ids["ann"])
+    assert {a["name"] for a in reader.authors()["authors"]} >= {"Alice", "Bob"}
+    with pytest.raises(va.BadRequest):
+        reader.search()

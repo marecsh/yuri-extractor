@@ -31,7 +31,7 @@ yuri-extractor/
 │   ├── search_index.py     the full-text search index (CLI)
 │   ├── verify_archive.py   archive verification (CLI)
 │   ├── view_archive.py     the web viewer server (CLI)
-│   └── viewer/             the viewer's page (index.html, app.js, markdown.js, theme.js, style.css)
+│   └── viewer/             the viewer's page (index.html, app.js, markdown.js, search.js, theme.js, style.css)
 ├── tests/                  unit tests, see TESTING.md
 ├── pytest.ini
 ├── requirements.txt
@@ -151,7 +151,7 @@ What you see: the server icon and name, channels grouped by category (private ch
 - replies (click to jump to the original), edited marks, pins, system messages (joins, pins, ...)
 - embeds, images (click to enlarge), video and **audio players**, other files as download cards, stickers, forwarded messages
 - reactions (hover to see who reacted, if you exported them)
-- infinite scroll in both directions, links you can bookmark (`#/channel/<id>/<message id>`), a pinned-messages panel, a member list, a per-channel media gallery (images, video, audio; a forum's gallery covers its posts), a date picker that jumps to the first message of that day, a light/dark switch (follows your system until you choose), and search (`from:name`, `has:image|video|audio|attachment|embed|link|pinned`, plus words)
+- infinite scroll in both directions, links you can bookmark (`#/channel/<id>/<message id>`), a pinned-messages panel, a member list, a per-channel media gallery (images, video, audio; a forum's gallery covers its posts), a date picker that jumps to the first message of that day, a light/dark switch (follows your system until you choose), and search with suggestions as you type: `from:`, `mentions:`, `in:`, `has:link|embed|attachment|image|video|audio|pinned`, `before:`, `during:`, `after:` (year, month or day), plus words. Quote names with spaces. Clicking outside the results hides them
 
 | Option | Description |
 |---|---|
