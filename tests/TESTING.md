@@ -24,9 +24,28 @@ starts a throw-away local web server to exercise the real `aiohttp` download pat
 | `test_phase2_serializers.py` | 16 | Emoji, sticker, event, webhook (no token), thread, member serializers and `emoji_key` |
 | `test_phase2_exporter.py` | 32 | Extras, threads and forum posts (active, archived, private, filters, limits), members, reaction users (resume, deleted messages, errors), media phase, a full run that must verify cleanly |
 | `test_media.py` | 24 | Downloader: content-addressed storage, dedupe, retries and back-off, `Retry-After`, expired links, size limits, resume, bounded concurrency, real HTTP |
+| `test_viewer_api.py` | 85 | The viewer backend: opening/refusing archives, read-only guarantees, channel tree, message paging (before, after, around, pins), replies, mentions, reactions, attachments, search, members, the HTTP server (routes, JSON errors, `Range` requests for audio/video, password protection), path traversal, forced download of `.html`/`.svg`, CSP compatibility of the page |
+| `test_viewer_js.py` | 2 | Runs the Node tests below (skipped without Node) |
 | `test_verify_archive.py` | 57 | The verification queries: a good archive passes, each kind of corruption is caught, files on disk, `--deep`, exit codes |
 
 `schema_v1.sql` is a frozen copy of the version 1 schema used by the migration tests.
+`demo_archive.py` builds a small realistic archive (channels, a thread, a forum post, replies, embeds,
+image/audio attachments, reactions, members...) used by the viewer tests; you can also use it to try
+the viewer: `python tests/demo_archive.py demo/9000.db && python src/view_archive.py demo/9000.db --open`.
+
+### JavaScript tests (the viewer's page)
+
+| File | Needs | What it covers |
+|---|---|---|
+| `tests/js/markdown.test.js` | Node 18+ | The markdown renderer: formatting, code, links (only http/https), mentions, emoji, timestamps, quotes/lists/headings, and XSS attempts (HTML, attribute breakouts, `javascript:` links, placeholder injection) |
+| `tests/js/ui_smoke.test.js` | Node 18+ and `npm install jsdom` | Starts the real server on the demo archive, loads the real page in a headless DOM and clicks through it: channel list, jumping to a reply, mentions, reactions, embeds, attachments, system messages, spoilers, paging in both directions without duplicates, pins, members, search, forum posts, broken-image fallbacks, and "no script errors". Skipped automatically when jsdom is missing. |
+
+```bash
+node --test tests/js/markdown.test.js
+npm install jsdom && node --test tests/js/ui_smoke.test.js    # optional
+```
+
+These tests run in a simulated DOM, not in a real browser, so they cannot judge layout or looks.
 
 ## Verifying a real archive
 
