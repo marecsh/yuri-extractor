@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
   <title>Archive</title>
+  <script src="/static/theme.js"></script>
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
@@ -22,10 +23,14 @@
         <div id="channel-title"></div>
         <div id="channel-topic"></div>
         <div class="spacer"></div>
+        <input id="jump-date" type="date" title="Jump to date" aria-label="Jump to date" hidden>
+        <button id="btn-gallery" class="icon-btn" title="Media gallery" aria-label="Media gallery">&#128444;</button>
         <button id="btn-pins" class="icon-btn" title="Pinned messages" aria-label="Pinned messages">&#128204;</button>
         <button id="btn-members" class="icon-btn" title="Member list" aria-label="Member list" hidden>&#128101;</button>
+        <button id="btn-theme" class="icon-btn" title="Switch light or dark theme" aria-label="Switch light or dark theme">&#9680;</button>
         <form id="search-form" autocomplete="off" role="search">
-          <input id="search-input" type="search" placeholder="Search" aria-label="Search">
+          <input id="search-input" type="search" placeholder="Search" aria-label="Search" role="combobox" aria-expanded="false" aria-controls="search-suggestions">
+          <div id="search-suggestions" role="listbox" hidden></div>
         </form>
       </header>
 
@@ -41,6 +46,7 @@
   </div>
   <div id="lightbox" hidden><img alt=""></div>
   <script src="/static/markdown.js"></script>
+  <script src="/static/search.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

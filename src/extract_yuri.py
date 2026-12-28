@@ -78,6 +78,7 @@ from urllib.parse import urlparse
 import discord
 
 import media as media_mod
+import search_index
 
 SCHEMA_VERSION = 2
 TOOL_NAME = "discord-archiver"
@@ -728,6 +729,10 @@ class Archive:
         self.db.execute("PRAGMA foreign_keys=ON")
         self._users_seen: dict[int, tuple] = {}
         self._init_schema()
+        if not search_index.exists(self.db):
+            log.info("Building the search index (once)")
+            if not search_index.ensure(self.db):
+                log.warning("This SQLite lacks FTS5 trigram support: search will be slower.")
 
     # -- lifecycle --------------------------------------------------------- #
     def _init_schema(self) -> None:

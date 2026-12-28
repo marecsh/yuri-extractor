@@ -5,6 +5,7 @@
 (function () {
   "use strict";
   const MD = window.DiscordMarkdown;
+  const SEARCH = window.ArchiveSearch;
   const CDN = "https://cdn.discordapp.com";
   const GROUP_MS = 7 * 60 * 1000;
   const NORMAL_TYPES = new Set(["default", "reply", "chat_input_command", "context_menu_command"]);
@@ -22,11 +23,11 @@
   const $ = (sel) => document.querySelector(sel);
   const els = {
     list: $("#channel-list"), messages: $("#messages"), title: $("#channel-title"), topic: $("#channel-topic"),
-    panel: $("#side-panel"), jump: $("#jump-latest"), search: $("#search-input"), lightbox: $("#lightbox"),
+    panel: $("#side-panel"), date: $("#jump-date"), jump: $("#jump-latest"), search: $("#search-input"), lightbox: $("#lightbox"),
   };
   const state = {
     guild: null, tree: null, nodes: new Map(), mentions: { users: {}, roles: {}, channels: {} },
-    view: null, token: 0, panel: null, collapsed: new Set(),
+    view: null, token: 0, panel: null, current: null, galleryKind: "", galleryToken: 0, searchToken: 0, collapsed: new Set(),
   };
 
   // ------------------------------------------------------------------------ helpers
@@ -267,12 +268,14 @@
     if (src && kind === "image") {
       const img = h("img", { class: "att-img" + (a.spoiler ? " spoilered" : ""), src, alt: a.description || a.filename,
                              loading: "lazy", "data-lightbox": "1" });
-      if (a.width && a.height) { img.setAttribute("width", a.width); img.setAttribute("height", a.height); }
-      return img;
+      return reserve(img, a.width, a.height, 480, 350);
     }
-    if (src && kind === "video") return h("video", { class: "att-video", src, controls: true, preload: "metadata" });
+    if (src && kind === "video") {
+      return reserve(h("video", { class: "att-video", src, controls: true, preload: "metadata" }), a.width, a.height, 480, 350);
+    }
     const icon = kind === "audio" ? "\uD83C\uDFB5" : kind === "video" ? "\uD83C\uDFAC" : kind === "image" ? "\uD83D\uDDBC\uFE0F" : (FILE_ICONS[ext] || "\uD83D\uDCC4");
     const meta = h("div", { class: "meta" });
+    let player = null;
     if (a.file) meta.append(h("a", { class: "fname", href: a.file, download: a.filename, text: a.filename }));
     else meta.append(h("span", { class: "fname", text: a.filename }));
     meta.append(h("div", { class: "fsize", text: sizeLabel }));
@@ -281,8 +284,9 @@
       const remote = MD.safeUrl(a.url || "");
       if (remote) meta.append(h("a", { class: "note", href: remote, target: "_blank", rel: "noopener noreferrer", text: "Original link (may have expired)" }));
     }
-    if (src && kind === "audio") meta.append(h("audio", { src, controls: true, preload: "none" }));
-    return h("div", { class: "att-card" + (a.file ? "" : " missing") }, h("span", { class: "ficon", text: icon }), meta);
+    if (src && kind === "audio") player = h("audio", { src, controls: true, preload: "metadata" });
+    return h("div", { class: "att-card" + (kind === "audio" ? " audio" : "") + (a.file ? "" : " missing") },
+             h("span", { class: "ficon", text: icon }), meta, player);
   }
 
   function stickerEl(s) {
@@ -300,7 +304,54 @@
     return h("div", { class: "reaction" + (r.me ? " me" : ""), title: who }, emoji, h("span", { class: "n", text: r.count }));
   }
 
+  // Gives media its final size before it loads, so that loading does not move the page.
+  function reserve(el, width, height, maxWidth, maxHeight) {
+    if (width > 0 && height > 0) {
+      const scale = Math.min(1, maxWidth / width, maxHeight / height);
+      el.style.width = Math.round(width * scale) + "px";
+      el.style.height = "auto";
+      el.style.aspectRatio = width + " / " + height;
+    }
+    return el;
+  }
+
+  // Remote embed media. Discord's proxy copy is tried if the original fails to load.
+  function embedSources(o) {
+    return [o && o.url, o && o.proxy_url].map((u) => u && MD.safeUrl(u)).filter(Boolean);
+  }
+  function embedMedia(tag, sources, props) {
+    return h(tag, Object.assign({ src: sources[0], "data-fallback": sources[1], "data-embed-media": "1" }, props));
+  }
+  function externalLink(url, props, ...children) {
+    return h("a", Object.assign({ href: url, target: "_blank", rel: "noopener noreferrer" }, props), ...children);
+  }
+
+  // Links to an image, GIF or video file are shown as the media itself, without a box.
+  function bareEmbed(e) {
+    if (e.type === "image") {
+      const src = embedSources(e.image || e.thumbnail);
+      const o = e.image || e.thumbnail || {};
+      return src.length ? reserve(embedMedia("img", src, { class: "att-img", alt: e.url || "image", loading: "lazy", "data-lightbox": "1" }),
+                                  o.width, o.height, 480, 350) : null;
+    }
+    const video = embedSources(e.video);
+    if (!video.length) return null;
+    const poster = embedSources(e.thumbnail)[0];
+    if (e.type === "gifv") {
+      const el = embedMedia("video", video, { class: "att-video", poster, loop: true, autoplay: true, playsinline: true });
+      el.muted = true;                       // the attribute alone does not allow autoplay
+      return reserve(el, e.video.width, e.video.height, 480, 350);
+    }
+    if (e.type === "video" && !e.provider && /\.(mp4|webm|mov|m4v|ogv)$/i.test(new URL(video[0]).pathname)) {
+      return reserve(embedMedia("video", video, { class: "att-video", poster, controls: true, preload: "metadata" }),
+                     e.video.width, e.video.height, 480, 350);
+    }
+    return null;                             // a player page (YouTube, ...): drawn as a card below
+  }
+
   function embedEl(e) {
+    const bare = bareEmbed(e);
+    if (bare) return bare;
     const color = typeof e.color === "number" ? "#" + e.color.toString(16).padStart(6, "0") : "";
     const box = h("div", { class: "embed", style: color ? "--embed-color:" + color : "" });
     const img = (o) => (o && o.url && MD.safeUrl(o.url)) || null;
@@ -327,19 +378,50 @@
       }
       box.append(grid);
     }
-    if (img(e.image)) box.append(h("img", { class: "e-image", src: img(e.image), alt: "", loading: "lazy", "data-lightbox": "1" }));
-    else if (e.video && thumb) box.append(h("img", { class: "e-image", src: thumb, alt: "", loading: "lazy" }));
-    if (thumb && !e.video) box.append(h("img", { class: "e-thumb", src: thumb, alt: "", loading: "lazy" }));
+    const images = embedSources(e.image), thumbs = embedSources(e.thumbnail);
+    if (images.length) box.append(reserve(embedMedia("img", images, { class: "e-image", alt: "", loading: "lazy", "data-lightbox": "1" }),
+                                          e.image.width, e.image.height, 440, 300));
+    else if (e.video && thumbs.length) {
+      // The page's security policy forbids third-party players, so playing opens the original site.
+      const cover = reserve(embedMedia("img", thumbs, { class: "e-image", alt: "", loading: "lazy" }),
+                            e.thumbnail.width, e.thumbnail.height, 440, 300);
+      const link = MD.safeUrl(e.url || "");
+      box.append(link ? externalLink(link, { class: "e-play", title: "Play on the original site" }, cover) : cover);
+    }
+    if (thumbs.length && !e.video) box.append(embedMedia("img", thumbs, { class: "e-thumb", alt: "", loading: "lazy" }));
     const foot = [e.footer && e.footer.text, e.timestamp && new Date(e.timestamp).toLocaleString()].filter(Boolean).join(" \u2022 ");
     if (foot) box.append(h("div", { class: "e-footer", text: foot }));
+    if (!box.childElementCount) {            // nothing to draw: never leave an empty box
+      const link = MD.safeUrl(e.url || "");
+      box.append(link ? externalLink(link, { text: e.url }) : h("span", { class: "time", text: "Embed preview not available" }));
+    }
     return box;
   }
 
   // ------------------------------------------------------------ windowed message list
   function newView(channelId) {
+    if (resized) resized.disconnect();
     state.view = { channelId, msgs: [], rows: new Map(), hasBefore: false, hasAfter: false, loading: false };
     return state.view;
   }
+
+  const rowHeights = new WeakMap();
+  let atBottom = true;
+  const resized = window.ResizeObserver && new ResizeObserver((entries) => {
+    const box = els.messages, top = box.getBoundingClientRect().top;
+    let shift = 0, changed = false;
+    for (const { target } of entries) {
+      if (!target.isConnected) continue;
+      const height = target.offsetHeight, old = rowHeights.get(target);
+      rowHeights.set(target, height);
+      if (old === undefined || old === height) continue;
+      changed = true;
+      if (target.getBoundingClientRect().top < top) shift += height - old;
+    }
+    if (!changed) return;
+    if (atBottom && state.view && !state.view.hasAfter) box.scrollTop = box.scrollHeight;
+    else if (shift) box.scrollTop += shift;
+  });
 
   function insertRows(view, msgs, where) {
     // where: "top" | "bottom". Builds with correct grouping against the neighbour message.
@@ -354,7 +436,7 @@
     for (const m of list) {
       const rows = buildRows(m, prev);
       view.rows.set(m.id, rows);
-      for (const r of rows) frag.append(r);
+      for (const r of rows) { frag.append(r); if (resized) resized.observe(r); }
       prev = m;
     }
     const anchor = els.messages.querySelector(".loader.top, .start-of-channel");
@@ -379,6 +461,12 @@
     const token = ++state.token;
     markActive(node.type === "thread" ? node.id : id);
     renderTopbar(node);
+    const changed = state.current !== id;
+    state.current = id;
+    const isForum = node.type === "forum" || node.type === "media";
+    els.date.hidden = isForum;
+    if (changed) els.date.value = "";
+    if (changed && state.panel === "gallery") showGallery();
     document.body.classList.remove("sidebar-open");
     if (node.type === "forum" || node.type === "media") { newView(null); els.jump.hidden = true; return showForum(node); }
     const view = newView(id);
@@ -399,6 +487,7 @@
     }
     insertRows(view, data.messages, "bottom");
     edgeMarkers(view, node);
+    atBottom = !aroundId;
     if (aroundId) focusMessage(aroundId); else els.messages.scrollTop = els.messages.scrollHeight;
   }
 
@@ -469,6 +558,7 @@
     state.panel = name;
     els.panel.hidden = !name;
     $("#btn-pins").classList.toggle("on", name === "pins");
+    $("#btn-gallery").classList.toggle("on", name === "gallery");
     $("#btn-members").classList.toggle("on", name === "members");
   }
   const togglePanel = (name, show) => { if (state.panel === name) setPanel(null); else { setPanel(name); show(); } };
@@ -492,6 +582,65 @@
     } catch (err) { els.panel.append(h("div", { class: "empty", text: err.message })); }
   }
 
+  // ------------------------------------------------------------------ media gallery
+  function galleryTile(item) {
+    const src = item.file || MD.safeUrl(item.url || "");
+    const tile = h("div", { class: "tile" + (item.spoiler ? " spoilered" : "") });
+    if (!src) {
+      tile.classList.add("missing");
+      tile.append(h("span", { text: "Not downloaded: " + item.filename }));
+    } else if (item.kind === "image") {
+      tile.append(h("img", { src, alt: item.filename, title: item.filename, loading: "lazy", "data-lightbox": "1" }));
+    } else if (item.kind === "video") {
+      tile.append(h("video", { src, controls: true, preload: "metadata", title: item.filename }));
+    } else {
+      tile.classList.add("wide");
+      tile.append(h("span", { class: "fname", text: item.filename }), h("audio", { src, controls: true, preload: "none" }));
+    }
+    tile.append(h("button", { class: "tile-jump", title: "Jump to message", "aria-label": "Jump to message",
+      "data-jump-channel": item.channel_id, "data-jump-message": item.message_id, text: "\u2197" }));
+    return tile;
+  }
+
+  async function showGallery(before) {
+    const token = ++state.galleryToken, channel = state.current, kind = state.galleryKind;
+    if (!before) {
+      const filters = [["", "All"], ["image", "Images"], ["video", "Video"], ["audio", "Audio"]].map(([k, label]) =>
+        h("button", { class: "icon-btn" + (k === kind ? " on" : ""), "data-gallery-kind": k, text: label }));
+      els.panel.replaceChildren(h("div", { class: "panel-title", text: "Media gallery" }),
+        h("div", { class: "gallery-filters" }, filters), h("div", { class: "gallery" }));
+    }
+    if (!channel) return;
+    const qs = new URLSearchParams({ kind });
+    if (before) qs.set("before", before);
+    const stale = () => token !== state.galleryToken || state.panel !== "gallery";
+    try {
+      const data = await api("/api/channels/" + channel + "/media?" + qs);
+      if (stale()) return;
+      els.panel.querySelector(".more")?.remove();
+      const grid = els.panel.querySelector(".gallery");
+      for (const item of data.items) grid.append(galleryTile(item));
+      if (!data.items.length && !before) els.panel.append(h("div", { class: "empty", text: "No media in this channel." }));
+      if (data.has_more) {
+        els.panel.append(h("div", { class: "empty more" }, h("button", { class: "icon-btn",
+          "data-gallery-more": data.items[data.items.length - 1].id, text: "Load more" })));
+      }
+    } catch (err) { if (!stale()) els.panel.append(h("div", { class: "empty", text: err.message })); }
+  }
+
+  // ------------------------------------------------------------------- jump to date
+  async function jumpToDate(value) {
+    const m = /^(\d{4})-(\d\d)-(\d\d)$/.exec(value);
+    const channel = state.current;
+    if (!m || !channel || +m[1] < 2015) return;        // Discord started in 2015; also skips half-typed years
+    const midnight = new Date(+m[1], +m[2] - 1, +m[3]).getTime();   // in the reader's time zone
+    const ms = BigInt(Math.max(0, midnight - 1420070400000));       // Discord's epoch
+    try {
+      const data = await api("/api/channels/" + channel + "/jump?from=" + (ms << 22n));
+      if (data.message_id && channel === state.current) goTo(channel, data.message_id);
+    } catch (err) { console.error(err); }
+  }
+
   async function showMembers() {
     els.panel.replaceChildren(h("div", { class: "panel-title", text: "Members" }));
     try {
@@ -507,39 +656,74 @@
     } catch (err) { els.panel.append(h("div", { class: "empty", text: err.message })); }
   }
 
-  function parseSearch(text) {
-    const out = { q: text, author: "", has: "" };
-    out.q = text.replace(/\bfrom:(\S+)/i, (m, a) => { out.author = a; return ""; })
-                .replace(/\bhas:(\w+)/i, (m, w) => { out.has = w.toLowerCase(); return ""; }).trim();
-    return out;
+  const snowflakeAt = (date) => String(BigInt(Math.max(0, date.getTime() - 1420070400000)) << 22n);
+
+  // Turns the typed text into API parameters; throws with a message for the reader.
+  function searchParams(text) {
+    const { q, filters } = SEARCH.parse(text);
+    const qs = new URLSearchParams({ q, author: filters.from || "", mentions: filters.mentions || "",
+                                     has: (filters.has || "").toLowerCase() });
+    if (filters.in) {
+      const wanted = filters.in.replace(/^#/, "").toLowerCase();
+      const node = [...state.nodes.values()].find((n) => n.name.toLowerCase() === wanted);
+      if (!node) throw new Error("No channel called " + filters.in);
+      qs.set("channel_id", node.id);
+    }
+    const min = [], max = [];
+    for (const key of ["before", "during", "after"]) {
+      if (filters[key] === undefined) continue;
+      const range = SEARCH.dateRange(filters[key]);
+      if (!range) throw new Error(key + ": needs a date such as 2026-03-14");
+      if (key === "before") max.push(range[0]);
+      else if (key === "after") min.push(range[1]);
+      else { min.push(range[0]); max.push(range[1]); }
+    }
+    if (min.length) qs.set("min_id", snowflakeAt(new Date(Math.max(...min))));
+    if (max.length) qs.set("max_id", snowflakeAt(new Date(Math.min(...max))));
+    return qs;
   }
 
+  let authors = null;
+  const suggestions = SEARCH.attach(els.search, $("#search-suggestions"), {
+    users: () => authors || (authors = api("/api/authors").then((d) => d.authors)
+      .catch((err) => { authors = null; console.error(err); return []; })),
+    // A forum holds no messages itself (its posts do), so it is not offered.
+    channels: () => [...state.nodes.values()].filter((n) => n.type !== "forum" && n.type !== "media").map((n) => n.name),
+  });
+
   async function runSearch(text, before) {
-    const s = parseSearch(text);
-    if (!s.q && !s.author && !s.has) return;
+    if (!text) return;
+    const token = ++state.searchToken;
+    const stale = () => token !== state.searchToken || state.panel !== "search";   // closed or replaced
+    const note = (message) => els.panel.replaceChildren(h("div", { class: "empty", text: message }));
     if (!before) { setPanel("search"); els.panel.replaceChildren(h("div", { class: "panel-title", text: "Searching\u2026" })); }
-    const qs = new URLSearchParams({ q: s.q, author: s.author, has: s.has });
-    if (before) qs.set("before", before);
     try {
+      const qs = searchParams(text);
+      if (before) qs.set("before", before);
       const data = await api("/api/search?" + qs);
+      if (stale()) return;
       mergeMentions(data.mentions);
       if (!before) els.panel.replaceChildren(h("div", { class: "panel-title", text: "Search results" }));
       els.panel.querySelector(".more")?.remove();
-      if (!data.messages.length && !before) els.panel.append(h("div", { class: "empty", text: "No results. Try from:name or has:image." }));
+      if (!data.messages.length && !before) els.panel.append(h("div", { class: "empty", text: "No results." }));
       for (const m of data.messages) els.panel.append(panelMessage(m, true));
       if (data.has_more) {
         const last = data.messages[data.messages.length - 1].id;
         els.panel.append(h("div", { class: "empty more" }, h("button", { class: "icon-btn", "data-search-more": last, "data-search-text": text, text: "Load more" })));
       }
-    } catch (err) { els.panel.replaceChildren(h("div", { class: "empty", text: err.message })); }
+    } catch (err) { if (!stale()) note(err.message); }
   }
 
   // ------------------------------------------------------------------------- events
   document.addEventListener("click", (ev) => {
     const t = ev.target;
     const closest = (sel) => (t.closest ? t.closest(sel) : null);
+    // A click anywhere outside the results and the search box hides the results, and still does its job.
+    if (state.panel === "search" && !closest("#side-panel") && !closest("#search-form") && !closest("#lightbox")) setPanel(null);
     const spoiler = closest(".spoiler");
     if (spoiler && !spoiler.classList.contains("revealed")) { spoiler.classList.add("revealed"); ev.preventDefault(); return; }
+    const hiddenTile = closest(".tile.spoilered");
+    if (hiddenTile && !closest(".tile-jump")) { hiddenTile.classList.remove("spoilered"); ev.preventDefault(); return; }
     const spoilered = closest(".att-img.spoilered");
     if (spoilered) { spoilered.classList.remove("spoilered"); return; }
     const lb = closest("[data-lightbox]");
@@ -556,9 +740,15 @@
     if (jump) { goTo(jump.getAttribute("data-jump-channel"), jump.getAttribute("data-jump-message")); return; }
     const row = closest("[data-channel]");
     if (row) { goTo(row.getAttribute("data-channel")); return; }
+    const kind = closest("[data-gallery-kind]");
+    if (kind) { state.galleryKind = kind.getAttribute("data-gallery-kind"); showGallery(); return; }
+    const older = closest("[data-gallery-more]");
+    if (older) { older.disabled = true; showGallery(older.getAttribute("data-gallery-more")); return; }
     const more = closest("[data-search-more]");
     if (more) { runSearch(more.getAttribute("data-search-text"), more.getAttribute("data-search-more")); return; }
     if (closest("#btn-pins")) togglePanel("pins", showPins);
+    else if (closest("#btn-gallery")) togglePanel("gallery", showGallery);
+    else if (closest("#btn-theme")) window.ArchiveTheme.toggle();
     else if (closest("#btn-members")) togglePanel("members", showMembers);
     else if (closest("#toggle-sidebar")) document.body.classList.toggle("sidebar-open");
     else if (closest("#jump-latest-btn") && state.view) openChannel(state.view.channelId);
@@ -568,6 +758,14 @@
   // Broken images fall back gracefully (an inline onerror would be blocked by the CSP).
   document.addEventListener("error", (ev) => {
     const img = ev.target;
+    if (img.dataset && img.dataset.embedMedia) {
+      const fallback = img.dataset.fallback;
+      if (fallback) { delete img.dataset.fallback; img.src = fallback; return; }
+      const link = MD.safeUrl(img.getAttribute("src") || "");
+      img.replaceWith(link ? externalLink(link, { class: "note", text: "Media unavailable (open link)" })
+                           : h("span", { class: "note", text: "Media unavailable" }));
+      return;
+    }
     if (!(img instanceof HTMLImageElement)) return;
     if (img.classList.contains("avatar")) img.replaceWith(fallbackAvatar(img.dataset.id || "0", img.dataset.name, img.className.replace(/\bavatar\b/, "").trim()));
     else if (img.classList.contains("emoji")) img.replaceWith(document.createTextNode(img.alt));
@@ -578,10 +776,13 @@
   els.messages.addEventListener("scroll", () => {
     if (!state.view || !state.view.channelId) return;
     const box = els.messages;
-    if (box.scrollTop < 300) loadMore("before");
-    if (box.scrollHeight - box.scrollTop - box.clientHeight < 300) loadMore("after");
+    const below = box.scrollHeight - box.scrollTop - box.clientHeight;
+    atBottom = below < 4;
+    if (box.scrollTop < 1500) loadMore("before");             // early, so the reader never hits the edge
+    if (below < 1500) loadMore("after");
   }, { passive: true });
 
+  els.date.addEventListener("change", () => jumpToDate(els.date.value));
   $("#search-form").addEventListener("submit", (ev) => { ev.preventDefault(); runSearch(els.search.value.trim()); });
   document.addEventListener("keydown", (ev) => {
     if (ev.key !== "Escape") return;
