@@ -22,11 +22,11 @@
   const $ = (sel) => document.querySelector(sel);
   const els = {
     list: $("#channel-list"), messages: $("#messages"), title: $("#channel-title"), topic: $("#channel-topic"),
-    panel: $("#side-panel"), jump: $("#jump-latest"), search: $("#search-input"), lightbox: $("#lightbox"),
+    panel: $("#side-panel"), date: $("#jump-date"), jump: $("#jump-latest"), search: $("#search-input"), lightbox: $("#lightbox"),
   };
   const state = {
     guild: null, tree: null, nodes: new Map(), mentions: { users: {}, roles: {}, channels: {} },
-    view: null, token: 0, panel: null, collapsed: new Set(),
+    view: null, token: 0, panel: null, current: null, galleryKind: "", galleryToken: 0, collapsed: new Set(),
   };
 
   // ------------------------------------------------------------------------ helpers
@@ -379,6 +379,12 @@
     const token = ++state.token;
     markActive(node.type === "thread" ? node.id : id);
     renderTopbar(node);
+    const changed = state.current !== id;
+    state.current = id;
+    const isForum = node.type === "forum" || node.type === "media";
+    els.date.hidden = isForum;
+    if (changed) els.date.value = "";
+    if (changed && state.panel === "gallery") showGallery();
     document.body.classList.remove("sidebar-open");
     if (node.type === "forum" || node.type === "media") { newView(null); els.jump.hidden = true; return showForum(node); }
     const view = newView(id);
@@ -469,6 +475,7 @@
     state.panel = name;
     els.panel.hidden = !name;
     $("#btn-pins").classList.toggle("on", name === "pins");
+    $("#btn-gallery").classList.toggle("on", name === "gallery");
     $("#btn-members").classList.toggle("on", name === "members");
   }
   const togglePanel = (name, show) => { if (state.panel === name) setPanel(null); else { setPanel(name); show(); } };
@@ -490,6 +497,65 @@
       if (!data.messages.length) els.panel.append(h("div", { class: "empty", text: "No pinned messages." }));
       for (const m of data.messages.reverse()) els.panel.append(panelMessage(m, false));
     } catch (err) { els.panel.append(h("div", { class: "empty", text: err.message })); }
+  }
+
+  // ------------------------------------------------------------------ media gallery
+  function galleryTile(item) {
+    const src = item.file || MD.safeUrl(item.url || "");
+    const tile = h("div", { class: "tile" + (item.spoiler ? " spoilered" : "") });
+    if (!src) {
+      tile.classList.add("missing");
+      tile.append(h("span", { text: "Not downloaded: " + item.filename }));
+    } else if (item.kind === "image") {
+      tile.append(h("img", { src, alt: item.filename, title: item.filename, loading: "lazy", "data-lightbox": "1" }));
+    } else if (item.kind === "video") {
+      tile.append(h("video", { src, controls: true, preload: "metadata", title: item.filename }));
+    } else {
+      tile.classList.add("wide");
+      tile.append(h("span", { class: "fname", text: item.filename }), h("audio", { src, controls: true, preload: "none" }));
+    }
+    tile.append(h("button", { class: "tile-jump", title: "Jump to message", "aria-label": "Jump to message",
+      "data-jump-channel": item.channel_id, "data-jump-message": item.message_id, text: "\u2197" }));
+    return tile;
+  }
+
+  async function showGallery(before) {
+    const token = ++state.galleryToken, channel = state.current, kind = state.galleryKind;
+    if (!before) {
+      const filters = [["", "All"], ["image", "Images"], ["video", "Video"], ["audio", "Audio"]].map(([k, label]) =>
+        h("button", { class: "icon-btn" + (k === kind ? " on" : ""), "data-gallery-kind": k, text: label }));
+      els.panel.replaceChildren(h("div", { class: "panel-title", text: "Media gallery" }),
+        h("div", { class: "gallery-filters" }, filters), h("div", { class: "gallery" }));
+    }
+    if (!channel) return;
+    const qs = new URLSearchParams({ kind });
+    if (before) qs.set("before", before);
+    const stale = () => token !== state.galleryToken || state.panel !== "gallery";
+    try {
+      const data = await api("/api/channels/" + channel + "/media?" + qs);
+      if (stale()) return;
+      els.panel.querySelector(".more")?.remove();
+      const grid = els.panel.querySelector(".gallery");
+      for (const item of data.items) grid.append(galleryTile(item));
+      if (!data.items.length && !before) els.panel.append(h("div", { class: "empty", text: "No media in this channel." }));
+      if (data.has_more) {
+        els.panel.append(h("div", { class: "empty more" }, h("button", { class: "icon-btn",
+          "data-gallery-more": data.items[data.items.length - 1].id, text: "Load more" })));
+      }
+    } catch (err) { if (!stale()) els.panel.append(h("div", { class: "empty", text: err.message })); }
+  }
+
+  // ------------------------------------------------------------------- jump to date
+  async function jumpToDate(value) {
+    const m = /^(\d{4})-(\d\d)-(\d\d)$/.exec(value);
+    const channel = state.current;
+    if (!m || !channel || +m[1] < 2015) return;        // Discord started in 2015; also skips half-typed years
+    const midnight = new Date(+m[1], +m[2] - 1, +m[3]).getTime();   // in the reader's time zone
+    const ms = BigInt(Math.max(0, midnight - 1420070400000));       // Discord's epoch
+    try {
+      const data = await api("/api/channels/" + channel + "/jump?from=" + (ms << 22n));
+      if (data.message_id && channel === state.current) goTo(channel, data.message_id);
+    } catch (err) { console.error(err); }
   }
 
   async function showMembers() {
@@ -540,6 +606,8 @@
     const closest = (sel) => (t.closest ? t.closest(sel) : null);
     const spoiler = closest(".spoiler");
     if (spoiler && !spoiler.classList.contains("revealed")) { spoiler.classList.add("revealed"); ev.preventDefault(); return; }
+    const hiddenTile = closest(".tile.spoilered");
+    if (hiddenTile && !closest(".tile-jump")) { hiddenTile.classList.remove("spoilered"); ev.preventDefault(); return; }
     const spoilered = closest(".att-img.spoilered");
     if (spoilered) { spoilered.classList.remove("spoilered"); return; }
     const lb = closest("[data-lightbox]");
@@ -556,9 +624,15 @@
     if (jump) { goTo(jump.getAttribute("data-jump-channel"), jump.getAttribute("data-jump-message")); return; }
     const row = closest("[data-channel]");
     if (row) { goTo(row.getAttribute("data-channel")); return; }
+    const kind = closest("[data-gallery-kind]");
+    if (kind) { state.galleryKind = kind.getAttribute("data-gallery-kind"); showGallery(); return; }
+    const older = closest("[data-gallery-more]");
+    if (older) { older.disabled = true; showGallery(older.getAttribute("data-gallery-more")); return; }
     const more = closest("[data-search-more]");
     if (more) { runSearch(more.getAttribute("data-search-text"), more.getAttribute("data-search-more")); return; }
     if (closest("#btn-pins")) togglePanel("pins", showPins);
+    else if (closest("#btn-gallery")) togglePanel("gallery", showGallery);
+    else if (closest("#btn-theme")) window.ArchiveTheme.toggle();
     else if (closest("#btn-members")) togglePanel("members", showMembers);
     else if (closest("#toggle-sidebar")) document.body.classList.toggle("sidebar-open");
     else if (closest("#jump-latest-btn") && state.view) openChannel(state.view.channelId);
@@ -582,6 +656,7 @@
     if (box.scrollHeight - box.scrollTop - box.clientHeight < 300) loadMore("after");
   }, { passive: true });
 
+  els.date.addEventListener("change", () => jumpToDate(els.date.value));
   $("#search-form").addEventListener("submit", (ev) => { ev.preventDefault(); runSearch(els.search.value.trim()); });
   document.addEventListener("keydown", (ev) => {
     if (ev.key !== "Escape") return;

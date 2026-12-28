@@ -28,7 +28,7 @@ def count(a: Archive, table: str, where: str = "1=1", *params) -> int:
 class TestSchema:
     def test_creates_all_tables(self, arc):
         names = {r[0] for r in arc.db.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'messages_fts%'")}
         assert names == EXPECTED_TABLES
 
     def test_pragmas(self, arc):

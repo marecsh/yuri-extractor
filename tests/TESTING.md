@@ -26,6 +26,7 @@ starts a throw-away local web server to exercise the real `aiohttp` download pat
 | `test_media.py` | 24 | Downloader: content-addressed storage, dedupe, retries and back-off, `Retry-After`, expired links, size limits, resume, bounded concurrency, real HTTP |
 | `test_viewer_api.py` | 85 | The viewer backend: opening/refusing archives, read-only guarantees, channel tree, message paging (before, after, around, pins), replies, mentions, reactions, attachments, search, members, the HTTP server (routes, JSON errors, `Range` requests for audio/video, password protection), path traversal, forced download of `.html`/`.svg`, CSP compatibility of the page |
 | `test_viewer_js.py` | 2 | Runs the Node tests below (skipped without Node) |
+| `test_phase4.py` | 19 | Search index (same results as a scan, Japanese text, backfill, deletes), media gallery, jump-to-date, the new HTTP routes |
 | `test_verify_archive.py` | 57 | The verification queries: a good archive passes, each kind of corruption is caught, files on disk, `--deep`, exit codes |
 
 `schema_v1.sql` is a frozen copy of the version 1 schema used by the migration tests.

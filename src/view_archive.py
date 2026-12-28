@@ -46,6 +46,8 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
+import search_index
+
 log = logging.getLogger("viewer")
 
 VIEWER_DIR = Path(__file__).with_name("viewer")
@@ -53,6 +55,7 @@ STATIC_FILES = {
     "index.html": "text/html; charset=utf-8",
     "app.js": "text/javascript; charset=utf-8",
     "markdown.js": "text/javascript; charset=utf-8",
+    "theme.js": "text/javascript; charset=utf-8",
     "style.css": "text/css; charset=utf-8",
 }
 MIN_SCHEMA = 2
@@ -63,6 +66,22 @@ MENTION_ROLE_RE = re.compile(r"<@&(\d+)>")
 MENTION_CHANNEL_RE = re.compile(r"<#(\d+)>")
 LISTED_CHANNEL_TYPES = {"text", "news", "forum", "media"}
 CDN = "https://cdn.discordapp.com"
+_IMAGE = ("png", "jpg", "jpeg", "gif", "webp", "avif", "bmp")
+_VIDEO = ("mp4", "webm", "mov", "m4v", "ogv")
+_AUDIO = ("mp3", "wav", "ogg", "oga", "m4a", "flac", "opus", "aac")
+
+
+def _media_condition(prefix: str, extensions: tuple) -> str:
+    by_name = " OR ".join(f"a.filename LIKE '%.{e}'" for e in extensions)
+    return (f"(COALESCE(a.content_type, '') LIKE '{prefix}/%' "
+            f"OR (a.content_type IS NULL AND ({by_name})))")
+
+
+GALLERY_KINDS = {
+    "image": f"({_media_condition('image', _IMAGE)} AND COALESCE(a.content_type, '') NOT LIKE 'image/svg%')",
+    "video": _media_condition("video", _VIDEO),
+    "audio": _media_condition("audio", _AUDIO),
+}
 
 
 class ArchiveError(Exception):
@@ -105,7 +124,10 @@ def snowflake_arg(value: Optional[str], name: str) -> Optional[int]:
         return None
     if not re.fullmatch(r"\d{1,20}", value):
         raise BadRequest(f"{name} must be a number")
-    return int(value)
+    number = int(value)
+    if number >= 2**63:
+        raise BadRequest(f"{name} is out of range")
+    return number
 
 
 # --------------------------------------------------------------------------- #
@@ -135,6 +157,14 @@ class ArchiveReader:
                 f"{self.db_path} uses schema v{version}; run extract_yuri.py once on it to "
                 f"upgrade it to v{MIN_SCHEMA}.")
         self._guild_id: Optional[int] = None
+        self.has_search_index = self._usable_search_index()
+
+    def _usable_search_index(self) -> bool:
+        try:
+            self.db.execute(f"SELECT rowid FROM {search_index.TABLE} LIMIT 0")
+        except sqlite3.OperationalError:     # no index, or this SQLite cannot read it
+            return False
+        return True
 
     # -- connections ---------------------------------------------------------- #
     @property
@@ -291,6 +321,49 @@ class ArchiveReader:
         out.update(has_before=has_before, has_after=has_after)
         return out
 
+    def first_message_from(self, channel_id: int, start: int) -> dict:
+        """The first message at or after snowflake `start`, else the newest one."""
+        row = (self.one("SELECT id FROM messages WHERE channel_id=? AND id>=? ORDER BY id LIMIT 1",
+                        (channel_id, start))
+               or self.one("SELECT id FROM messages WHERE channel_id=? ORDER BY id DESC LIMIT 1",
+                           (channel_id,)))
+        if row is None and not self._channel_exists(channel_id):
+            raise NotFound(f"Unknown channel {channel_id}")
+        return {"message_id": sid(row["id"]) if row else None}
+
+    def gallery(self, channel_id: int, kind: str = "", before: Optional[int] = None,
+                limit: int = 60) -> dict:
+        """Images, video and audio of a channel, newest first. A forum includes its posts."""
+        if kind and kind not in GALLERY_KINDS:
+            raise BadRequest("kind must be image, video or audio")
+        if not self._channel_exists(channel_id) and self.one(
+                "SELECT 1 FROM messages WHERE channel_id=? LIMIT 1", (channel_id,)) is None:
+            raise NotFound(f"Unknown channel {channel_id}")
+        limit = max(1, min(int(limit), 100))
+        wanted = [kind] if kind else list(GALLERY_KINDS)
+        where = [f"(m.channel_id = ? OR m.channel_id IN (SELECT t.id FROM threads t "
+                 f"JOIN channels c ON c.id = t.parent_id "
+                 f"WHERE c.id = ? AND c.type IN ('forum', 'media')))",
+                 "(" + " OR ".join(GALLERY_KINDS[k] for k in wanted) + ")"]
+        params: list = [channel_id, channel_id]
+        if before is not None:
+            where.append("a.id < ?")
+            params.append(before)
+        cases = " ".join(f"WHEN {GALLERY_KINDS[k]} THEN '{k}'" for k in GALLERY_KINDS)
+        rows = self.all(
+            f"""SELECT a.id, a.message_id, m.channel_id, a.filename, a.url, a.spoiler,
+                       CASE {cases} END AS kind,
+                       (SELECT i.sha256 FROM media_items i WHERE i.kind='attachment'
+                        AND i.ref = CAST(a.id AS TEXT) AND i.status='ok') AS sha
+                FROM attachments a JOIN messages m ON m.id = a.message_id
+                WHERE {' AND '.join(where)} ORDER BY a.id DESC LIMIT ?""", (*params, limit + 1))
+        items = [{
+            "id": sid(r["id"]), "message_id": sid(r["message_id"]), "channel_id": sid(r["channel_id"]),
+            "filename": r["filename"], "kind": r["kind"], "spoiler": bool(r["spoiler"]),
+            "file": self._media_url(r["sha"]), "url": self._remote(r["url"]),
+        } for r in rows[:limit]]
+        return {"items": items, "has_more": len(rows) > limit}
+
     def _channel_exists(self, channel_id: int) -> bool:
         return bool(self.one("SELECT 1 FROM channels WHERE id=? UNION SELECT 1 FROM threads WHERE id=?",
                              (channel_id, channel_id)))
@@ -304,7 +377,11 @@ class ArchiveReader:
             raise BadRequest("has must be attachment, image, video, audio, embed, link or pinned")
         limit = max(1, min(int(limit), 50))
         where, params = [], []
-        if q:
+        if q and self.has_search_index and len(q) >= search_index.MIN_QUERY:
+            where.append(f"m.id IN (SELECT rowid FROM {search_index.TABLE} "
+                         f"WHERE {search_index.TABLE} MATCH ?)")
+            params.append(search_index.match_query(q))
+        elif q:
             where.append("m.content LIKE ? ESCAPE '\\'")
             params.append(like_pattern(q))
         if author:
@@ -670,6 +747,17 @@ class Handler(BaseHTTPRequestHandler):
                     int(m.group(1)), snowflake_arg(q("before"), "before"),
                     snowflake_arg(q("after"), "after"), snowflake_arg(q("around"), "around"),
                     int(q("limit", "50") or 50), q("pinned") == "1"))
+            m = re.fullmatch(r"channels/(\d+)/media", route)
+            if m:
+                return self._json(r.gallery(
+                    int(m.group(1)), q("kind"), snowflake_arg(q("before"), "before"),
+                    int(q("limit", "60") or 60)))
+            m = re.fullmatch(r"channels/(\d+)/jump", route)
+            if m:
+                start = snowflake_arg(q("from"), "from")
+                if start is None:
+                    raise BadRequest("from is required")
+                return self._json(r.first_message_from(int(m.group(1)), start))
             self._error(404, "Unknown API route")
         except BadRequest as exc:
             self._error(400, str(exc))
@@ -744,12 +832,6 @@ def make_server(reader: ArchiveReader, host: str = "127.0.0.1", port: int = 8000
                 password: Optional[str] = None) -> ThreadingHTTPServer:
     handler = type("BoundHandler", (Handler,), {"reader": reader, "password": password})
     return ViewerServer((host, port), handler)
-def make_server(reader: ArchiveReader, host: str = "127.0.0.1", port: int = 8000,
-                password: Optional[str] = None) -> ThreadingHTTPServer:
-    handler = type("BoundHandler", (Handler,), {"reader": reader, "password": password})
-    server = ThreadingHTTPServer((host, port), handler)
-    server.daemon_threads = True
-    return server
 
 
 # --------------------------------------------------------------------------- #
