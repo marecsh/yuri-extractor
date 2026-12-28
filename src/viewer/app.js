@@ -273,6 +273,7 @@
     if (src && kind === "video") return h("video", { class: "att-video", src, controls: true, preload: "metadata" });
     const icon = kind === "audio" ? "\uD83C\uDFB5" : kind === "video" ? "\uD83C\uDFAC" : kind === "image" ? "\uD83D\uDDBC\uFE0F" : (FILE_ICONS[ext] || "\uD83D\uDCC4");
     const meta = h("div", { class: "meta" });
+    let player = null;
     if (a.file) meta.append(h("a", { class: "fname", href: a.file, download: a.filename, text: a.filename }));
     else meta.append(h("span", { class: "fname", text: a.filename }));
     meta.append(h("div", { class: "fsize", text: sizeLabel }));
@@ -281,8 +282,9 @@
       const remote = MD.safeUrl(a.url || "");
       if (remote) meta.append(h("a", { class: "note", href: remote, target: "_blank", rel: "noopener noreferrer", text: "Original link (may have expired)" }));
     }
-    if (src && kind === "audio") meta.append(h("audio", { src, controls: true, preload: "none" }));
-    return h("div", { class: "att-card" + (a.file ? "" : " missing") }, h("span", { class: "ficon", text: icon }), meta);
+    if (src && kind === "audio") player = h("audio", { src, controls: true, preload: "metadata" });
+    return h("div", { class: "att-card" + (kind === "audio" ? " audio" : "") + (a.file ? "" : " missing") },
+             h("span", { class: "ficon", text: icon }), meta, player);
   }
 
   function stickerEl(s) {
@@ -300,7 +302,40 @@
     return h("div", { class: "reaction" + (r.me ? " me" : ""), title: who }, emoji, h("span", { class: "n", text: r.count }));
   }
 
+  // Remote embed media. Discord's proxy copy is tried if the original fails to load.
+  function embedSources(o) {
+    return [o && o.url, o && o.proxy_url].map((u) => u && MD.safeUrl(u)).filter(Boolean);
+  }
+  function embedMedia(tag, sources, props) {
+    return h(tag, Object.assign({ src: sources[0], "data-fallback": sources[1], "data-embed-media": "1" }, props));
+  }
+  function externalLink(url, props, ...children) {
+    return h("a", Object.assign({ href: url, target: "_blank", rel: "noopener noreferrer" }, props), ...children);
+  }
+
+  // Links to an image, GIF or video file are shown as the media itself, without a box.
+  function bareEmbed(e) {
+    if (e.type === "image") {
+      const src = embedSources(e.image || e.thumbnail);
+      return src.length ? embedMedia("img", src, { class: "att-img", alt: e.url || "image", loading: "lazy", "data-lightbox": "1" }) : null;
+    }
+    const video = embedSources(e.video);
+    if (!video.length) return null;
+    const poster = embedSources(e.thumbnail)[0];
+    if (e.type === "gifv") {
+      const el = embedMedia("video", video, { class: "att-video", poster, loop: true, autoplay: true, playsinline: true });
+      el.muted = true;                       // the attribute alone does not allow autoplay
+      return el;
+    }
+    if (e.type === "video" && !e.provider && /\.(mp4|webm|mov|m4v|ogv)$/i.test(new URL(video[0]).pathname)) {
+      return embedMedia("video", video, { class: "att-video", poster, controls: true, preload: "metadata" });
+    }
+    return null;                             // a player page (YouTube, ...): drawn as a card below
+  }
+
   function embedEl(e) {
+    const bare = bareEmbed(e);
+    if (bare) return bare;
     const color = typeof e.color === "number" ? "#" + e.color.toString(16).padStart(6, "0") : "";
     const box = h("div", { class: "embed", style: color ? "--embed-color:" + color : "" });
     const img = (o) => (o && o.url && MD.safeUrl(o.url)) || null;
@@ -327,11 +362,21 @@
       }
       box.append(grid);
     }
-    if (img(e.image)) box.append(h("img", { class: "e-image", src: img(e.image), alt: "", loading: "lazy", "data-lightbox": "1" }));
-    else if (e.video && thumb) box.append(h("img", { class: "e-image", src: thumb, alt: "", loading: "lazy" }));
-    if (thumb && !e.video) box.append(h("img", { class: "e-thumb", src: thumb, alt: "", loading: "lazy" }));
+    const images = embedSources(e.image), thumbs = embedSources(e.thumbnail);
+    if (images.length) box.append(embedMedia("img", images, { class: "e-image", alt: "", loading: "lazy", "data-lightbox": "1" }));
+    else if (e.video && thumbs.length) {
+      // The page's security policy forbids third-party players, so playing opens the original site.
+      const cover = embedMedia("img", thumbs, { class: "e-image", alt: "", loading: "lazy" });
+      const link = MD.safeUrl(e.url || "");
+      box.append(link ? externalLink(link, { class: "e-play", title: "Play on the original site" }, cover) : cover);
+    }
+    if (thumbs.length && !e.video) box.append(embedMedia("img", thumbs, { class: "e-thumb", alt: "", loading: "lazy" }));
     const foot = [e.footer && e.footer.text, e.timestamp && new Date(e.timestamp).toLocaleString()].filter(Boolean).join(" \u2022 ");
     if (foot) box.append(h("div", { class: "e-footer", text: foot }));
+    if (!box.childElementCount) {            // nothing to draw: never leave an empty box
+      const link = MD.safeUrl(e.url || "");
+      box.append(link ? externalLink(link, { text: e.url }) : h("span", { class: "time", text: "Embed preview not available" }));
+    }
     return box;
   }
 
@@ -642,6 +687,14 @@
   // Broken images fall back gracefully (an inline onerror would be blocked by the CSP).
   document.addEventListener("error", (ev) => {
     const img = ev.target;
+    if (img.dataset && img.dataset.embedMedia) {
+      const fallback = img.dataset.fallback;
+      if (fallback) { delete img.dataset.fallback; img.src = fallback; return; }
+      const link = MD.safeUrl(img.getAttribute("src") || "");
+      img.replaceWith(link ? externalLink(link, { class: "note", text: "Media unavailable (open link)" })
+                           : h("span", { class: "note", text: "Media unavailable" }));
+      return;
+    }
     if (!(img instanceof HTMLImageElement)) return;
     if (img.classList.contains("avatar")) img.replaceWith(fallbackAvatar(img.dataset.id || "0", img.dataset.name, img.className.replace(/\bavatar\b/, "").trim()));
     else if (img.classList.contains("emoji")) img.replaceWith(document.createTextNode(img.alt));
