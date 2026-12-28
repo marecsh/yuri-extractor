@@ -268,10 +268,11 @@
     if (src && kind === "image") {
       const img = h("img", { class: "att-img" + (a.spoiler ? " spoilered" : ""), src, alt: a.description || a.filename,
                              loading: "lazy", "data-lightbox": "1" });
-      if (a.width && a.height) { img.setAttribute("width", a.width); img.setAttribute("height", a.height); }
-      return img;
+      return reserve(img, a.width, a.height, 480, 350);
     }
-    if (src && kind === "video") return h("video", { class: "att-video", src, controls: true, preload: "metadata" });
+    if (src && kind === "video") {
+      return reserve(h("video", { class: "att-video", src, controls: true, preload: "metadata" }), a.width, a.height, 480, 350);
+    }
     const icon = kind === "audio" ? "\uD83C\uDFB5" : kind === "video" ? "\uD83C\uDFAC" : kind === "image" ? "\uD83D\uDDBC\uFE0F" : (FILE_ICONS[ext] || "\uD83D\uDCC4");
     const meta = h("div", { class: "meta" });
     let player = null;
@@ -303,6 +304,17 @@
     return h("div", { class: "reaction" + (r.me ? " me" : ""), title: who }, emoji, h("span", { class: "n", text: r.count }));
   }
 
+  // Gives media its final size before it loads, so that loading does not move the page.
+  function reserve(el, width, height, maxWidth, maxHeight) {
+    if (width > 0 && height > 0) {
+      const scale = Math.min(1, maxWidth / width, maxHeight / height);
+      el.style.width = Math.round(width * scale) + "px";
+      el.style.height = "auto";
+      el.style.aspectRatio = width + " / " + height;
+    }
+    return el;
+  }
+
   // Remote embed media. Discord's proxy copy is tried if the original fails to load.
   function embedSources(o) {
     return [o && o.url, o && o.proxy_url].map((u) => u && MD.safeUrl(u)).filter(Boolean);
@@ -318,7 +330,9 @@
   function bareEmbed(e) {
     if (e.type === "image") {
       const src = embedSources(e.image || e.thumbnail);
-      return src.length ? embedMedia("img", src, { class: "att-img", alt: e.url || "image", loading: "lazy", "data-lightbox": "1" }) : null;
+      const o = e.image || e.thumbnail || {};
+      return src.length ? reserve(embedMedia("img", src, { class: "att-img", alt: e.url || "image", loading: "lazy", "data-lightbox": "1" }),
+                                  o.width, o.height, 480, 350) : null;
     }
     const video = embedSources(e.video);
     if (!video.length) return null;
@@ -326,10 +340,11 @@
     if (e.type === "gifv") {
       const el = embedMedia("video", video, { class: "att-video", poster, loop: true, autoplay: true, playsinline: true });
       el.muted = true;                       // the attribute alone does not allow autoplay
-      return el;
+      return reserve(el, e.video.width, e.video.height, 480, 350);
     }
     if (e.type === "video" && !e.provider && /\.(mp4|webm|mov|m4v|ogv)$/i.test(new URL(video[0]).pathname)) {
-      return embedMedia("video", video, { class: "att-video", poster, controls: true, preload: "metadata" });
+      return reserve(embedMedia("video", video, { class: "att-video", poster, controls: true, preload: "metadata" }),
+                     e.video.width, e.video.height, 480, 350);
     }
     return null;                             // a player page (YouTube, ...): drawn as a card below
   }
@@ -364,10 +379,12 @@
       box.append(grid);
     }
     const images = embedSources(e.image), thumbs = embedSources(e.thumbnail);
-    if (images.length) box.append(embedMedia("img", images, { class: "e-image", alt: "", loading: "lazy", "data-lightbox": "1" }));
+    if (images.length) box.append(reserve(embedMedia("img", images, { class: "e-image", alt: "", loading: "lazy", "data-lightbox": "1" }),
+                                          e.image.width, e.image.height, 440, 300));
     else if (e.video && thumbs.length) {
       // The page's security policy forbids third-party players, so playing opens the original site.
-      const cover = embedMedia("img", thumbs, { class: "e-image", alt: "", loading: "lazy" });
+      const cover = reserve(embedMedia("img", thumbs, { class: "e-image", alt: "", loading: "lazy" }),
+                            e.thumbnail.width, e.thumbnail.height, 440, 300);
       const link = MD.safeUrl(e.url || "");
       box.append(link ? externalLink(link, { class: "e-play", title: "Play on the original site" }, cover) : cover);
     }
@@ -383,9 +400,28 @@
 
   // ------------------------------------------------------------ windowed message list
   function newView(channelId) {
+    if (resized) resized.disconnect();
     state.view = { channelId, msgs: [], rows: new Map(), hasBefore: false, hasAfter: false, loading: false };
     return state.view;
   }
+
+  const rowHeights = new WeakMap();
+  let atBottom = true;
+  const resized = window.ResizeObserver && new ResizeObserver((entries) => {
+    const box = els.messages, top = box.getBoundingClientRect().top;
+    let shift = 0, changed = false;
+    for (const { target } of entries) {
+      if (!target.isConnected) continue;
+      const height = target.offsetHeight, old = rowHeights.get(target);
+      rowHeights.set(target, height);
+      if (old === undefined || old === height) continue;
+      changed = true;
+      if (target.getBoundingClientRect().top < top) shift += height - old;
+    }
+    if (!changed) return;
+    if (atBottom && state.view && !state.view.hasAfter) box.scrollTop = box.scrollHeight;
+    else if (shift) box.scrollTop += shift;
+  });
 
   function insertRows(view, msgs, where) {
     // where: "top" | "bottom". Builds with correct grouping against the neighbour message.
@@ -400,7 +436,7 @@
     for (const m of list) {
       const rows = buildRows(m, prev);
       view.rows.set(m.id, rows);
-      for (const r of rows) frag.append(r);
+      for (const r of rows) { frag.append(r); if (resized) resized.observe(r); }
       prev = m;
     }
     const anchor = els.messages.querySelector(".loader.top, .start-of-channel");
@@ -451,6 +487,7 @@
     }
     insertRows(view, data.messages, "bottom");
     edgeMarkers(view, node);
+    atBottom = !aroundId;
     if (aroundId) focusMessage(aroundId); else els.messages.scrollTop = els.messages.scrollHeight;
   }
 
@@ -739,8 +776,10 @@
   els.messages.addEventListener("scroll", () => {
     if (!state.view || !state.view.channelId) return;
     const box = els.messages;
-    if (box.scrollTop < 300) loadMore("before");
-    if (box.scrollHeight - box.scrollTop - box.clientHeight < 300) loadMore("after");
+    const below = box.scrollHeight - box.scrollTop - box.clientHeight;
+    atBottom = below < 4;
+    if (box.scrollTop < 1500) loadMore("before");             // early, so the reader never hits the edge
+    if (below < 1500) loadMore("after");
   }, { passive: true });
 
   els.date.addEventListener("change", () => jumpToDate(els.date.value));
