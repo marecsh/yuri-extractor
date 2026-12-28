@@ -183,10 +183,10 @@ class ArchiveReader:
 
     def _emoji_files(self) -> dict:
         """Downloaded custom emojis: id -> /media/<sha>, so message text can use local copies."""
-        return {sid(r["id"]): self._media_url(r["sha"]) for r in self.all(
+        return {
+            sid(r["id"]): self._media_url(r["sha"]) for r in self.all(
             """SELECT e.id, i.sha256 AS sha FROM emojis e JOIN media_items i
-               ON i.kind='emoji' AND i.ref = CAST(e.id AS TEXT) AND i.status='ok'""")}
-
+               ON i.kind='emoji' AND i.ref = CAST(e.id AS TEXT) AND i.status='ok'""")
         }
 
     def _default_channel(self, g: sqlite3.Row) -> Optional[str]:
