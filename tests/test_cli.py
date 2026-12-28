@@ -48,7 +48,7 @@ def args(tmp_path, **over):
               fresh=False, limit=None, list_guilds=False, verbose=False,
               no_threads=False, reactions=False, members=False, media=False,
               media_kinds=media.ALL_KINDS, max_file_size=None, media_concurrency=4,
-              everything=False)
+              everything=False, exclude_channels=[])
     ns.update(over)
     return argparse.Namespace(**ns)
 

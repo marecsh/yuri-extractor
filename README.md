@@ -87,13 +87,10 @@ python src/extract_yuri.py --guild-id 123456789012345678 --out ./archive
 python src/extract_yuri.py --guild-id 123456789012345678 --out ./archive --all
 
 # Include only specified channels, and their first 500 messages
-python src/export_discord.py --guild-id 123456789012345678 --channels 111 222 --limit 500
+python src/extract_yuri.py --guild-id 123456789012345678 --channels 111 222 --limit 500
 
 # Exclude specified channels
-python src/export_discord.py --guild-id 123456789012345678 --exclude-channels 111 222
-
-# Invalid: argparse rejects this automatically
-python src/export_discord.py --guild-id 123456789012345678 --channels 111 --exclude-channels 222
+python src/extract_yuri.py --guild-id 123456789012345678 --exclude-channels 111 222
 
 # Media only up to 25 MB, attachments and emojis only
 python src/extract_yuri.py --guild-id 123456789012345678 --media \
@@ -109,6 +106,7 @@ python src/verify_archive.py archive/123456789012345678.db
 | `--guild-id` | ID of the server to export. |
 | `--out` | Output directory. Default: `archive`. The database is `<out>/<guild_id>.db`, media goes in `<out>/<guild_id>_media/`. |
 | `--channels` | Only export these channel IDs. Threads of a selected channel are included; a thread ID can also be given directly. |
+| `--exclude-channels` | Skip these channel IDs and their threads; a thread ID can also be given. Cannot be combined with `--channels`. Data already in the archive is kept. |
 | `--limit N` | Archive at most N messages per channel or thread, oldest first, counting messages already archived. Never deletes anything. |
 | `--no-threads` | Skip threads and forum posts (they are exported by default). |
 | `--reactions` | Also record who reacted. One extra request per message that has reactions. |

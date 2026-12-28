@@ -350,3 +350,17 @@ def test_full_run_with_every_option_produces_a_verified_archive(arc, tmp_path, c
     assert conn.execute("SELECT COUNT(*) FROM reaction_users").fetchone()[0] == 2
     assert conn.execute("SELECT COUNT(*) FROM media_items WHERE status='ok'").fetchone()[0] == 4
     conn.close()
+
+
+def test_excluded_channels_and_their_threads_are_skipped(tmp_path):
+    keep = f.FakeText(10, "general", [])
+    skip = f.FakeText(11, "secret", [])
+    threads = [f.FakeThread(100, "kept", 10, []), f.FakeThread(101, "hidden", 11, []),
+               f.FakeThread(102, "excluded by id", 10, [])]
+    guild = f.fake_guild([keep, skip], active_threads=threads)
+    from extract_yuri import Archive
+    arc = Archive(tmp_path / "x.db")
+    exporter = Exporter(guild, arc, set(), 2, False, exclude_channels={11, 102})
+    assert [c.id for c in exporter.message_channels([keep, skip])] == [10]
+    assert set(asyncio.run(exporter.discover_threads([keep, skip]))) == {100}
+    arc.close()
